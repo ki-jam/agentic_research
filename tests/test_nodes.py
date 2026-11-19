@@ -1413,6 +1413,85 @@ def test_consolidation_clears_rewind_flag_after_one_pass(monkeypatch):
     )
 
 
+def test_consolidation_rewind_forces_backlog_pass(monkeypatch):
+    """Regression: the review screen's 'rewind' command must force one more
+    backlog pass. The router runs AFTER consolidation, so it can never see
+    _rewind_from — consolidation must override the route itself. Before the
+    fix the flag was cleared in the same pass the router would have read
+    it, so 'rewind' was a no-op and a plan parked at max iterations could
+    not be restarted in place.
+    """
+    from nodes.consolidation import consolidation_node
+    from config import settings
+    from config.settings import workflow_config
+
+    class MockModel:
+        def invoke(self, prompt, **kwargs):
+            return type(
+                "R",
+                (),
+                {
+                    "content": json.dumps(
+                        {
+                            "ready": False,
+                            "gaps": [],
+                            "confidence": "low",
+                        }
+                    )
+                },
+            )()
+
+    monkeypatch.setattr(
+        settings.LLMConfig,
+        "get_chat_model",
+        lambda self, model="", max_tokens=None, task="": MockModel(),
+    )
+    monkeypatch.setattr(workflow_config, "max_iterations", 1)
+    plan_id = create_plan("Test", [])
+    create_questions(plan_id, [{"question": "Q1", "priority": "high"}])
+    # iteration 5 >= max 1 → the decision logic routes to human_review;
+    # rewind must override that.
+    state = {
+        "plan_ref": plan_id,
+        "iteration_count": 5,
+        "_rewind_from": 5,
+    }
+    result = consolidation_node(state)
+    assert result["_route"] == "manage_backlog"
+    assert result["_rewind_from"] is None  # cleared in the same pass (P0-1)
+
+
+def test_curation_continue_at_max_iterations_rearms_budget():
+    """Regression: 'continue' at the max-iterations review must re-arm the
+    iteration budget. The counter only ever grew before, so the next
+    consolidation saw iteration >= max again and routed straight back to
+    the review screen — a plan with open questions could never execute
+    them (the stuck-plan dead end)."""
+    from nodes.curation import curate_knowledge_node
+
+    result = curate_knowledge_node(
+        {"_human_response": "continue", "_hit_max_iterations": True}
+    )
+    assert result["_human_response"] is None
+    assert result["iteration_count"] == 0
+
+
+def test_curation_continue_below_max_leaves_counter_untouched():
+    """'continue' at a normal (cadence) review must not touch the counter —
+    only the max-iterations review re-arms the budget."""
+    from nodes.curation import curate_knowledge_node
+
+    result = curate_knowledge_node(
+        {
+            "_human_response": "continue",
+            "_hit_max_iterations": False,
+            "iteration_count": 3,
+        }
+    )
+    assert "iteration_count" not in result
+    assert result["_human_response"] is None
+
+
 def test_consolidation_adds_gaps_even_with_pending_questions(monkeypatch):
     """Regression fix: DoD gaps should be added as questions even when the
     pending queue isn't empty. The old code had `not get_pending_questions(plan_id)`
@@ -2922,6 +3001,68 @@ def test_e2e_max_iterations_interim_then_stop(e2e_env, monkeypatch):
     # different gap texts per iteration), but should be >= 2.
     assert total_q >= 2
     assert n_resolved >= 2
+
+
+def test_e2e_continue_at_max_iterations_researches_remaining_questions(
+    e2e_env, monkeypatch
+):
+    """Regression for the stuck-plan dead end: at max iterations with open
+    questions left, 'continue' used to route straight back to the review
+    screen (the counter only ever grew), so the plan could never execute
+    the rest of its question bank. Now 'continue' re-arms the budget and
+    the loop keeps researching until the bank is closed."""
+    from graph.workflow import build_app
+    from langgraph.checkpoint.memory import MemorySaver
+    from langgraph.types import Command
+    from config.settings import workflow_config
+
+    monkeypatch.setattr(workflow_config, "max_iterations", 2)
+    monkeypatch.setattr(workflow_config, "review_every_n_iterations", 99)
+
+    app = build_app(MemorySaver())
+    thread = "e2e-scenario-3"
+    cfg = {"configurable": {"thread_id": thread}}
+    initial = {
+        "original_query": "E2E research topic gamma",
+        "questions": [
+            {"question": "What is the mechanism?", "priority": "high"},
+            {"question": "What are the trade-offs?", "priority": "high"},
+            {"question": "What are the failure modes?", "priority": "medium"},
+        ],
+    }
+
+    payload = _stream(app, initial, cfg)
+    assert payload is not None, "graph should suspend at the interim review"
+    assert "INTERIM ANALYSIS (max iterations reached)" in payload["prompt"]
+    # Two questions researched before the budget ran out; the third plus
+    # the DoD gap question are still open.
+    assert "2/4 closed" in payload["prompt"]
+
+    # 'continue' must keep researching: each remaining question is closed
+    # before the re-armed budget runs out again.
+    payload2 = _stream(app, Command(resume="continue"), cfg)
+    assert payload2 is not None, "graph should suspend at the next interim review"
+    assert "3/4 closed" in payload2["prompt"]
+
+    payload3 = _stream(app, Command(resume="continue"), cfg)
+    assert payload3 is not None, "graph should suspend at the next interim review"
+    assert "4/4 closed" in payload3["prompt"]
+
+    payload4 = _stream(app, Command(resume="stop"), cfg)
+    assert payload4 is None, "graph should finish after 'stop'"
+
+    state = app.get_state(cfg)
+    assert state.next == ()
+    assert state.values["is_done"] is True
+    assert "E2E-REPORT" in state.values["final_report"]
+
+    plan_ref = state.values["plan_ref"]
+    with get_db() as conn:
+        n_resolved = conn.execute(
+            "SELECT COUNT(*) c FROM questions WHERE plan_id=? AND status='resolved'",
+            (plan_ref,),
+        ).fetchone()["c"]
+    assert n_resolved == 4
 
 
 # ── Dedup & Prioritize ──────────────────────────────────────────────

@@ -280,6 +280,20 @@ def consolidation_node(state) -> dict:
     else:
         route = "manage_backlog"
 
+    # Rewind: the review screen's "rewind" command forces exactly one more
+    # backlog pass. The flag is consumed HERE, not by the router — the
+    # router runs after this node, so a flag left in state would be
+    # invisible to it (and the old "clear after one pass" logic cleared it
+    # in the very pass the router would have read it: rewind was a no-op
+    # and a plan parked at max iterations could not restart in place).
+    # Overriding the route and clearing the flag in the same pass keeps
+    # the P0-1 invariant: consolidation always clears the flag, so it can
+    # never pin the graph to manage_backlog.
+    rewind_from = state.get("_rewind_from")
+    if rewind_from is not None:
+        route = "manage_backlog"
+    clear_rewind = {"_rewind_from": None} if rewind_from is not None else {}
+
     # ── Self-correction: turn DoD gaps into questions ──────────
     # If the LLM identifies specific gaps and the queue isn't already
     # drowning in gaps, add them as questions so the loop can actually
@@ -330,12 +344,6 @@ def consolidation_node(state) -> dict:
                         existing_kw.add(w)
         if added:
             print(f"  [DOD GAPS → QUESTIONS] Added {added} gap(s) to the question bank")
-
-    # ── Consume _rewind_from flag after one backlog pass ────────
-    # The flag tells the router to jump to manage_backlog once. After
-    # that pass, clear it so normal _route-based routing resumes.
-    rewind_from = state.get("_rewind_from")
-    clear_rewind = {"_rewind_from": None} if rewind_from is not None else {}
 
     return {
         "iteration_count": iteration,

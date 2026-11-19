@@ -383,6 +383,10 @@ def _build_interim_prompt(
         lines.append(
             f"  Valid findings: {len(valid_findings)} | Discarded: {len(discarded_findings)}"
         )
+        lines.append(
+            '  "continue" re-arms the iteration budget and keeps researching; '
+            '"stop" writes the report now.'
+        )
         if quality.get("gaps"):
             lines.append("")
             lines.append("  Identified gaps:")
@@ -559,6 +563,15 @@ def curate_knowledge_node(state) -> dict:
 
     response = state.get("_human_response", "continue")
     if not response or response == "continue":
+        # "continue" at the max-iterations review must keep researching —
+        # that's what the menu promises. Without this, the next
+        # consolidation sees iteration >= max again and routes straight
+        # back to the review screen (the counter only ever grew), so a
+        # plan with open questions could never execute them. Re-arm the
+        # budget: the counter resets and the review cadence (review_every)
+        # paces the next check-in.
+        if state.get("_hit_max_iterations"):
+            return {"_human_response": None, "iteration_count": 0}
         return {"_human_response": None}
 
     if response == "stop":
