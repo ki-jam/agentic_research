@@ -163,24 +163,51 @@ def _extract_findings(state, question: dict, context: str) -> tuple[list, str | 
     Returns (findings, error). On LLM/parse failure findings is [] and
     error describes what went wrong — the caller must NOT treat that as
     "no findings found".
+
+    Retries: a single bad response (empty body, invalid JSON) is a
+    stochastic failure, not a permanent one. The local model can spend its
+    whole budget on reasoning and return an empty answer, which parse_json
+    turns into a cryptic JSONDecodeError. Letting that fail the question
+    immediately blocks the whole plan (a failed question is non-terminal
+    and the backlog never re-picks it), so we retry once first — the same
+    pattern the two-pass report uses ("one retry recovers stochastic
+    failures").
     """
-    try:
-        prompt = EXTRACTION_USER.format(
-            question=question["question"],
-            scope=scope_for_plan(state.get("plan_ref", "")),
-            context=context,
-        )
+    prompt = EXTRACTION_USER.format(
+        question=question["question"],
+        scope=scope_for_plan(state.get("plan_ref", "")),
+        context=context,
+    )
 
-        model = config.get_chat_model(task="extraction")
-        response = invoke_with_cost(
-            model, f"{EXTRACTION_SYSTEM}\n\n{prompt}", task="extraction"
-        )
-        data = parse_json(response.content)
+    last_error = ""
+    for attempt in range(1, 3):
+        try:
+            model = config.get_chat_model(task="extraction")
+            response = invoke_with_cost(
+                model, f"{EXTRACTION_SYSTEM}\n\n{prompt}", task="extraction"
+            )
 
-        if not isinstance(data, list):
-            data = [data] if data else []
+            # Empty/whitespace-only content would fail parse_json with an
+            # unhelpful "Expecting value: line 1 column 1 (char 0)"; surface
+            # what actually happened instead.
+            content = response.content
+            if isinstance(content, str) and not content.strip():
+                raise ValueError("LLM returned an empty response (no content to parse)")
 
-        return data, None
+            data = parse_json(content)
 
-    except Exception as e:
-        return [], str(e)
+            if not isinstance(data, list):
+                data = [data] if data else []
+
+            return data, None
+
+        except Exception as e:
+            last_error = str(e)
+            if attempt == 1:
+                print(
+                    f"  [EXTRACTION] attempt 1 failed "
+                    f"({type(e).__name__}: {last_error[:120]}); retrying once",
+                    flush=True,
+                )
+
+    return [], last_error

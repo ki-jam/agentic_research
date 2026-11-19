@@ -2136,6 +2136,103 @@ def test_extraction_llm_failure_marks_question_failed(monkeypatch):
     assert stats.get("failed") == 1
 
 
+def test_extraction_retries_on_empty_response(monkeypatch):
+    """A single empty LLM response must NOT fail the question.
+
+    Regression: the local model returned an empty body, parse_json raised
+    JSONDecodeError ("Expecting value: line 1 column 1 (char 0)"), and the
+    question was marked failed on the first attempt. As the plan's only
+    question, that blocked readiness and the loop spun to max iterations.
+    One retry recovers the stochastic failure, so the question resolves.
+    """
+    from nodes.extraction import extract_and_verify_node
+    from config import settings
+
+    calls = {"n": 0}
+
+    class FlakyModel:
+        def invoke(self, prompt, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return type("Response", (), {"content": ""})()
+            return type(
+                "Response",
+                (),
+                {
+                    "content": json.dumps(
+                        [
+                            {
+                                "facts": [
+                                    {"claim": "Recovered fact", "confidence": "high"}
+                                ],
+                                "summary": "Recovered summary",
+                                "discovered_questions": [],
+                                "tags": ["test"],
+                            }
+                        ]
+                    )
+                },
+            )()
+
+    monkeypatch.setattr(
+        settings.LLMConfig,
+        "get_chat_model",
+        lambda self, model="", max_tokens=None, task="": FlakyModel(),
+    )
+    plan_id = create_plan("Test", [])
+    create_questions(plan_id, [{"question": "Q1?", "priority": "high"}])
+    q = get_pending_question(plan_id)
+    set_question_in_progress(q["id"])
+    store_raw_result(q["id"], plan_id, "Q1?", "mock", "Some content", "Title")
+
+    result = extract_and_verify_node({"plan_ref": plan_id})
+    assert result == {}
+
+    # Retry engaged (2 calls) and the question recovered to resolved
+    assert calls["n"] == 2
+    assert all_questions_are_resolved(plan_id) is True
+    findings = get_plan_findings(plan_id)
+    assert len(findings) == 1
+    assert findings[0]["summary"] == "Recovered summary"
+
+
+def test_extraction_persistent_empty_response_marks_failed_with_clear_error(
+    monkeypatch,
+):
+    """If the LLM keeps returning empty bodies, the question is marked
+    failed with a clear message — not the cryptic JSONDecodeError.
+    """
+    from nodes.extraction import extract_and_verify_node
+    from config import settings
+
+    class EmptyModel:
+        def invoke(self, prompt, **kwargs):
+            return type("Response", (), {"content": "   "})()
+
+    monkeypatch.setattr(
+        settings.LLMConfig,
+        "get_chat_model",
+        lambda self, model="", max_tokens=None, task="": EmptyModel(),
+    )
+    plan_id = create_plan("Test", [])
+    create_questions(plan_id, [{"question": "Q1?", "priority": "high"}])
+    q = get_pending_question(plan_id)
+    set_question_in_progress(q["id"])
+    store_raw_result(q["id"], plan_id, "Q1?", "mock", "Some content", "Title")
+
+    result = extract_and_verify_node({"plan_ref": plan_id})
+    assert result == {}
+
+    assert all_questions_are_resolved(plan_id) is False
+    stats = get_plan_stats(plan_id)
+    assert stats.get("failed") == 1
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT last_error FROM questions WHERE id=?", (q["id"],)
+        ).fetchone()
+    assert row["last_error"] == "LLM returned an empty response (no content to parse)"
+
+
 def test_extraction_attribution_uses_source_index(monkeypatch):
     """Findings should link to the raw result indicated by each fact's
     'source' index, not blindly to raw_result_ids[0].
