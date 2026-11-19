@@ -419,6 +419,30 @@ def _run_resume(ref: str) -> None:
         print('  python run.py ask "your query"')
         sys.exit(1)
 
+    interrupted = next((t for t in state.tasks if getattr(t, "interrupts", None)), None)
+    if interrupted is None and not state.next:
+        # Already at END: state.values is set, no pending node, no
+        # interrupt. Resuming would stream nothing into a finished graph
+        # and end in a bare "Research complete." — instead, say the plan
+        # is finished and show the exact commands for the real options.
+        plan_id = state.values.get("plan_ref") or ref
+        print(theme.header("Plan already finished", thread_id))
+        print(theme.yellow("  Nothing to resume — this plan already reached the end."))
+        print("  What you can do:")
+        print(
+            "    Read the report:           "
+            + theme.cyan(f"python run.py report {plan_id}")
+        )
+        print(
+            "    Restart the research loop: "
+            + theme.cyan(f"python run.py ask --plan-id {plan_id}")
+        )
+        print(
+            "    Start a new plan:          "
+            + theme.cyan('python run.py ask "your query"')
+        )
+        return
+
     print(theme.header("Resuming session", thread_id))
     _print_effective_config()
     try:
@@ -426,9 +450,6 @@ def _run_resume(ref: str) -> None:
         # interrupt payload. Never show the review screen in that case:
         # the user's reply would be consumed as a resume value for a
         # graph that isn't actually suspended.
-        interrupted = next(
-            (t for t in state.tasks if getattr(t, "interrupts", None)), None
-        )
         if interrupted is not None:
             # Suspended at a review interrupt — re-display the payload
             # stored in the checkpoint (no LLM calls needed).
@@ -436,13 +457,12 @@ def _run_resume(ref: str) -> None:
             response = ui_review.ask_review_response(payload)
             input_obj = Command(resume=response)
         else:
-            # Completed or crashed mid-node: continue from the checkpoint.
-            if state.next:
-                print(
-                    theme.dim(
-                        "  Session crashed mid-node — continuing from the last checkpoint."
-                    )
+            # Crashed mid-node: continue from the checkpoint.
+            print(
+                theme.dim(
+                    "  Session crashed mid-node — continuing from the last checkpoint."
                 )
+            )
             input_obj = None
         run_loop(app, input_obj, cfg)
     except (KeyboardInterrupt, EOFError):

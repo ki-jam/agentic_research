@@ -40,6 +40,7 @@ from db.knowledge import (  # noqa: E402
     create_questions,
     save_report,
     set_question_failed,
+    set_question_resolved,
 )
 from test_nodes import MockLLM, _mock_search  # noqa: E402
 from ui import review as ui_review  # noqa: E402
@@ -542,6 +543,40 @@ class TestMainDispatch:
         assert len(consumed) == 1 and "Your command" in consumed[0]
         assert fake.stream_calls == [Command(resume="continue")]
 
+    def test_resume_completed_plan_shows_restart_guidance(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        """A plan that already reached END (state.values set, no pending
+        node, no interrupt): resuming would stream nothing into a
+        finished graph and end in a bare "Research complete." — no idea
+        what to do next. Now: say the plan is finished and show the
+        exact commands for the real options."""
+        from config.settings import paths_config
+
+        monkeypatch.setattr(paths_config, "base_dir", str(tmp_path))
+        fake = _FakeApp(
+            _FakeSnapshot(
+                next_=(),
+                tasks=(),
+                values={"plan_ref": "plan_done", "final_report": "done"},
+            ),
+            stream_events=[],
+        )
+        monkeypatch.setattr(run_mod, "build_app", lambda: fake)
+        consumed = []
+        _script_input(monkeypatch, ["stop"], record=consumed)
+
+        run_mod.main(["resume", "plan_done"])
+
+        out = capsys.readouterr().out
+        assert "already finished" in out
+        assert "python run.py report plan_done" in out
+        assert "python run.py ask --plan-id plan_done" in out
+        assert 'python run.py ask "your query"' in out
+        # Nothing was streamed into the finished graph, nothing was read.
+        assert fake.stream_calls == []
+        assert consumed == []
+
     def test_config_overrides(self, monkeypatch):
         from config.settings import config, workflow_config
 
@@ -586,6 +621,46 @@ class TestPlans:
         out = capsys.readouterr().out
         assert "Query:" in out
         assert plan_id in out
+
+    def test_show_plans_lists_resume_commands(self, monkeypatch, capsys):
+        create_plan("Plans hint seed", [])
+        _script_input(monkeypatch, ["q"])
+        run_mod.main(["plans"])
+        out = capsys.readouterr().out
+        assert "python run.py resume <plan_id>" in out
+        assert "python run.py ask --plan-id <plan_id>" in out
+
+    def test_show_plan_detail_shows_resume_commands(self, capsys):
+        plan_id = create_plan("Resume hint seed", [])
+        qids = create_questions(
+            plan_id,
+            [
+                {"question": "Open question?", "priority": "high"},
+                {"question": "Broken question?", "priority": "medium"},
+            ],
+        )
+        set_question_failed(qids[1], "boom")
+        run_mod.main(["plan", plan_id])
+        out = capsys.readouterr().out
+        assert "How to resume" in out
+        assert f"python run.py resume {plan_id}" in out
+        assert f"python run.py ask --plan-id {plan_id}" in out
+        assert f"python run.py backlog {plan_id}" in out
+        assert "retry <n>" in out
+
+    def test_show_plan_detail_done_shows_report_and_restart(self, capsys):
+        plan_id = create_plan("Done hint seed", [])
+        qids = create_questions(
+            plan_id, [{"question": "Closed question?", "priority": "high"}]
+        )
+        set_question_resolved(qids[0])
+        run_mod.main(["plan", plan_id])
+        out = capsys.readouterr().out
+        assert "How to resume" in out
+        assert "All questions are closed" in out
+        assert f"python run.py report {plan_id}" in out
+        assert f"python run.py ask --plan-id {plan_id}" in out
+        assert f"python run.py resume {plan_id}" not in out
 
 
 # ── ui/views.py — backlog browser ───────────────────────────────────

@@ -84,6 +84,12 @@ def show_plans(input_fn=None) -> None:
         print(
             theme.dim("  Type a number or plan ID to inspect · r = refresh · q = quit")
         )
+        print(
+            theme.dim(
+                "  resume: python run.py resume <plan_id> · "
+                "restart: python run.py ask --plan-id <plan_id>"
+            )
+        )
         try:
             line = input_fn(theme.prompt("plan> ")).strip()
         except (EOFError, KeyboardInterrupt):
@@ -154,6 +160,40 @@ def show_plan_detail(plan_id: str) -> None:
                 f"  {r['id']}  {theme.dim(r['created_at'][:19])}  "
                 f"{theme.dim('— read with: python run.py report ' + plan_id)}"
             )
+
+    # How to get this plan moving again — the exact commands.
+    print(theme.section("How to resume"))
+    failed_n = sum(1 for r in rows if r["status"] == "failed")
+    if open_count > 0:
+        print(
+            "  Continue where it stopped:    "
+            + theme.cyan(f"python run.py resume {plan_id}")
+            + theme.dim("  (same session, from the last checkpoint)")
+        )
+        print(
+            "  Restart the research loop:    "
+            + theme.cyan(f"python run.py ask --plan-id {plan_id}")
+            + theme.dim("  (fresh session, same question bank)")
+        )
+        if failed_n:
+            print(
+                "  Retry a failed question:      "
+                + theme.cyan(f"python run.py backlog {plan_id}")
+                + theme.dim(f"  (then: retry <n> — {failed_n} failed)")
+            )
+    elif total == 0:
+        print(theme.dim("  No questions in the bank yet — nothing to resume."))
+    else:
+        print("  All questions are closed — the plan is done.")
+        print(
+            "  Read the report:              "
+            + theme.cyan(f"python run.py report {plan_id}")
+        )
+        print(
+            "  Restart the research loop:    "
+            + theme.cyan(f"python run.py ask --plan-id {plan_id}")
+            + theme.dim("  (fresh session, same question bank)")
+        )
 
 
 def _pick_plan(input_fn) -> str | None:
