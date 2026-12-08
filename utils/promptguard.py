@@ -41,6 +41,8 @@ import os
 from pathlib import Path
 from typing import List, Tuple
 
+from utils.audit import log_event
+
 # Lazy import — transformers is optional (only needed if PromptGuard is used).
 # The rest of the agent works without it.
 _tokenizer = None
@@ -147,7 +149,7 @@ def scan_text(text: str, chunk_size: int = 512) -> Tuple[bool, float]:
     return flagged, mean_score
 
 
-def guard_results(results: List[dict]) -> Tuple[List[dict], int]:
+def guard_results(results: List[dict], plan_id: str | None = None) -> Tuple[List[dict], int]:
     """Ingestion gate — scan search results BEFORE they reach the DB/LLM.
 
     Each result's title+content is classified by PromptGuard.  Results
@@ -157,6 +159,7 @@ def guard_results(results: List[dict]) -> Tuple[List[dict], int]:
     Args:
         results: Search results as returned by the search engines
             (list of dicts with "title", "url", "content" keys).
+        plan_id: Optional plan ID for the audit log (audit guard_* events).
 
     Returns:
         (clean_results, blocked_count)
@@ -181,6 +184,11 @@ def guard_results(results: List[dict]) -> Tuple[List[dict], int]:
             # Model unavailable / failed — fail open, warn once per process.
             if not _guard_warned:
                 _guard_warned = True
+                log_event(
+                    "guard_unavailable",
+                    plan_id,
+                    reason=f"{type(e).__name__}: {str(e).splitlines()[0][:120]}",
+                )
                 print(
                     f"  [GUARD] PromptGuard unavailable "
                     f"({type(e).__name__}: {str(e).splitlines()[0][:120]}) — "
@@ -195,6 +203,7 @@ def guard_results(results: List[dict]) -> Tuple[List[dict], int]:
             )
         else:
             clean.append(r)
+    log_event("guard_evaluated", plan_id, checked=len(results), blocked=blocked)
     return clean, blocked
 
 

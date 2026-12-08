@@ -130,12 +130,21 @@ def run_loop(app, input_obj, cfg: dict):
 
 def _print_cost_summary():
     """Print the session cost summary (per-model, per-task)."""
+    from utils.audit import log_event
     from utils.cost import get_active_tracker
 
     tracker = get_active_tracker()
     if not tracker:
         return
     s = tracker.get_summary()
+    log_event(
+        "session_cost",
+        calls=s["total_calls"],
+        input_tokens=s["input_tokens"],
+        output_tokens=s["output_tokens"],
+        estimated_cost=round(s["estimated_cost"], 6),
+        per_task={t: c for t, c in s["per_task"].items() if c > 0},
+    )
     models = s["models"]
     print(theme.section("Session cost"))
     if len(models) <= 1:

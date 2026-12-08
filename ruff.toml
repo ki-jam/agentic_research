@@ -1,0 +1,20 @@
+# Minimal lint config — mechanical checks only.
+#
+# Design/behavior issues (prompt reuse, re-verification cost, missing graph
+# edges) are NOT lintable; they are covered by tests/test_guardrails.py
+# regression tests, per-task cost breakdowns, and draw_mermaid() inspection.
+target-version = "py313"
+line-length = 100
+
+[lint]
+select = [
+    "E4",  # import conventions
+    "E7",  # statement syntax (e.g. == None, duplicate keys)
+    "E9",  # runtime errors (syntax errors, undefined at parse level)
+    "F",   # pyflakes: unused imports/vars, undefined names
+]
+# E501 (line-too-long) is deliberately OFF. Current violations (~35) are
+# mostly data strings — SQL column lists, test fixture queries, prompt text —
+# where reflowing or # noqa adds noise without improving readability.
+# Prompt strings are behavior-sensitive and should not be auto-reflowed.
+# To enable later: add "E501" to select above.

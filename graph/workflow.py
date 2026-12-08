@@ -46,6 +46,7 @@ from nodes.curation import (
     human_review_interrupt,
     curate_knowledge_node,
 )
+from utils.audit import log_event
 from utils.cost import CostTracker, get_active_tracker, set_active_tracker
 from utils.llm import invoke_with_cost
 
@@ -555,6 +556,15 @@ def _write_findings_node(state) -> dict:
     if plan_id:
         report_id = save_report(plan_id, query, report_text)
         print(f"  [REPORT] Saved {report_id}")
+        log_event(
+            "report_written",
+            plan_id,
+            report_id=report_id,
+            passes=0 if last_exc is not None else report_passes,
+            valid_findings=len(valid_findings),
+            open_questions=open_questions,
+            citations=citation_stats.get("inline_refs", 0),
+        )
 
     return {
         "final_report": report_text,
@@ -619,7 +629,14 @@ def _write_findings_no_evidence_node(state) -> dict:
     if plan_id:
         from db.knowledge import save_report
 
-        save_report(plan_id, query, report_text)
+        report_id = save_report(plan_id, query, report_text)
+        log_event(
+            "report_written",
+            plan_id,
+            report_id=report_id,
+            no_evidence=True,
+            reason=gate.get("reason", "unknown"),
+        )
 
     return {
         "final_report": report_text,

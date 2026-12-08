@@ -26,6 +26,7 @@ from db.knowledge import (
     get_plan_findings,
     report_quality_gate,
 )
+from utils.audit import log_event
 from utils.llm import parse_json, invoke_with_cost
 from utils.quality import filter_quality, is_science_topic
 from utils.scope import build_scope_block
@@ -94,9 +95,7 @@ def _evaluate_readiness(
             "\n".join(
                 f"- {q.get('question', '')}"
                 for q in (
-                    plan.get("questions", [])
-                    if isinstance(plan.get("questions", []), list)
-                    else []
+                    plan.get("questions", []) if isinstance(plan.get("questions", []), list) else []
                 )
             )
             or "(none)"
@@ -225,9 +224,7 @@ def consolidation_node(state) -> dict:
         # LLM evaluation unavailable — heuristic fallback: ready iff every
         # question is terminal (resolved/discarded) and we have enough findings.
         quality = {
-            "ready": bool(
-                all_resolved and num_findings >= workflow_config.min_findings
-            ),
+            "ready": bool(all_resolved and num_findings >= workflow_config.min_findings),
             "gaps": [],
             "confidence": "low",
             "heuristic": True,
@@ -326,11 +323,7 @@ def consolidation_node(state) -> dict:
         for gap in quality["gaps"]:
             if added >= 5:
                 break
-            if (
-                isinstance(gap, str)
-                and gap.strip()
-                and gap != "Questions still pending"
-            ):
+            if isinstance(gap, str) and gap.strip() and gap != "Questions still pending":
                 # Skip if gap text overlaps significantly with an existing question
                 gap_kw = {w for w in gap.lower().split() if len(w) > 3}
                 if gap_kw & existing_kw:
@@ -344,6 +337,16 @@ def consolidation_node(state) -> dict:
                         existing_kw.add(w)
         if added:
             print(f"  [DOD GAPS → QUESTIONS] Added {added} gap(s) to the question bank")
+
+    log_event(
+        "route_decided",
+        plan_id,
+        route=route,
+        iteration=iteration,
+        ready=bool(quality.get("ready")) if quality else None,
+        hit_max_iterations=bool(hit_max_iterations) if route == "human_review" else False,
+        open_questions=(coverage or {}).get("open"),
+    )
 
     return {
         "iteration_count": iteration,
@@ -427,9 +430,7 @@ def _question_coverage(plan_id: str) -> dict:
         return {"total": 0, "closed": 0, "open": 0, "high_open": 0}
     total = len(rows)
     closed = sum(1 for r in rows if r[0] in ("resolved", "discarded"))
-    high_open = sum(
-        1 for r in rows if r[0] not in ("resolved", "discarded") and r[1] == "high"
-    )
+    high_open = sum(1 for r in rows if r[0] not in ("resolved", "discarded") and r[1] == "high")
     return {
         "total": total,
         "closed": closed,
@@ -526,9 +527,7 @@ def _check_citation_coverage(plan_id: str) -> dict:
                 (plan_id,),
             ).fetchall()
         result["has_citation_raw"] = len(rows) > 0
-        result["missing_findings"] = any(
-            r[0] in ("pending", "in_progress", "failed") for r in rows
-        )
+        result["missing_findings"] = any(r[0] in ("pending", "in_progress", "failed") for r in rows)
     except Exception:
         pass
     return result

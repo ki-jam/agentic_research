@@ -26,6 +26,7 @@ iteration retries it.
 
 from __future__ import annotations
 
+from utils.audit import log_event
 from utils.verifier import verify_findings, _verify_alignment_llm
 from db.knowledge import get_plan_findings
 from db.engine import get_db
@@ -82,6 +83,13 @@ def verify_findings_node(state) -> dict:
             flagged = sum(1 for v in existing.values() if v.get("flagged"))
             total = len(existing)
             print(f"  [VERIFIER] Checked {total} findings, {flagged} flagged for review")
+            log_event(
+                "verdicts_deterministic",
+                plan_id,
+                checked=total,
+                flagged=flagged,
+                flagged_ids=[fid for fid, v in existing.items() if v.get("flagged")],
+            )
             return {"_verification": existing}
     except Exception as e:
         # Verification must never block the pipeline
@@ -119,6 +127,8 @@ def verify_alignment_node(state) -> dict:
         return {}
 
     aligned_verdicts: dict[str, dict] = {}
+    llm_calls = 0  # LLM checks actually attempted this pass
+    skipped = 0  # findings carried over (already llm_checked)
 
     for finding in findings:
         finding_id = finding["id"]
@@ -130,6 +140,7 @@ def verify_alignment_node(state) -> dict:
         # Verify-once: an LLM verdict from an earlier iteration stands.
         if prev.get("llm_checked"):
             aligned_verdicts[finding_id] = prev
+            skipped += 1
             continue
 
         # Skip findings without a source
@@ -166,6 +177,7 @@ def verify_alignment_node(state) -> dict:
         question = row["query"]
 
         try:
+            llm_calls += 1
             result = _verify_alignment_llm(raw_content, facts, summary, question)
 
             # Merge into existing verdicts
@@ -198,5 +210,13 @@ def verify_alignment_node(state) -> dict:
         flagged = sum(1 for v in aligned_verdicts.values() if v.get("flagged"))
         total = len(aligned_verdicts)
         print(f"  [ALIGNMENT] Checked {total} findings, {flagged} flagged for review")
+        log_event(
+            "verdicts_alignment",
+            plan_id,
+            checked=total,
+            flagged=flagged,
+            llm_calls=llm_calls,
+            skipped_already_checked=skipped,
+        )
 
     return {"_verification": aligned_verdicts}

@@ -17,6 +17,7 @@ from db.knowledge import (
     create_finding,
     create_knowledge_entry,
 )
+from utils.audit import log_event
 from utils.llm import parse_json, invoke_with_cost
 from utils.scope import scope_for_plan
 
@@ -146,10 +147,20 @@ def extract_and_verify_node(state) -> dict:
         )
 
     # Check for new questions discovered during extraction
+    new_question_count = 0
     for new_q in findings:
         discovered = new_q.get("discovered_questions", [])
         for dq in discovered:
             add_question(plan_id, dq, discovered_by="extraction")
+            new_question_count += 1
+
+    log_event(
+        "findings_extracted",
+        plan_id,
+        question_id=question["id"],
+        findings=len(findings),
+        new_questions=new_question_count,
+    )
 
     # Mark question as resolved
     set_question_resolved(question["id"])

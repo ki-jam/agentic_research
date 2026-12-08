@@ -16,6 +16,7 @@ from db.knowledge import (
     set_question_in_progress,
     update_question_priority,
 )
+from utils.audit import log_event
 from utils.llm import parse_json, invoke_with_cost
 
 
@@ -34,6 +35,8 @@ def manage_backlog_node(state) -> dict:
     # DB is the source of truth — always get the full list
     pending = get_pending_questions(plan_id)
     if not pending:
+        # Empty backlog is the decision that ends the research loop.
+        log_event("backlog_empty", plan_id, iteration=state.get("iteration_count", 0))
         return {}
 
     # Only re-prioritize if we have enough questions to make it worthwhile
@@ -46,6 +49,14 @@ def manage_backlog_node(state) -> dict:
     top = pending[0]
     if top.get("id"):
         set_question_in_progress(top["id"])
+    log_event(
+        "question_selected",
+        plan_id,
+        question_id=top.get("id"),
+        priority=top.get("priority"),
+        pending=len(pending),
+        iteration=iteration,
+    )
 
     return {}
 
@@ -107,7 +118,5 @@ Example:
 
     # Fallback: sort by original priority (no LLM)
     priority_order = {"high": 0, "medium": 1, "low": 2}
-    pending_questions.sort(
-        key=lambda q: priority_order.get(q.get("priority", "medium"), 1)
-    )
+    pending_questions.sort(key=lambda q: priority_order.get(q.get("priority", "medium"), 1))
     return pending_questions

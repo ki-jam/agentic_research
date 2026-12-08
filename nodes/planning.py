@@ -10,6 +10,7 @@ from __future__ import annotations
 from config.prompts import REFINE_SYSTEM, REFINE_USER
 from config.settings import config, workflow_config
 from db.knowledge import create_plan, create_questions
+from utils.audit import log_event
 from utils.llm import parse_json, invoke_with_cost
 from utils.scope import build_scope_block
 
@@ -35,6 +36,11 @@ def make_plan_node(state, config=None) -> dict:
         similar = find_similar_active_plans(
             state.get("original_query", ""), exclude_plan_id=exclude
         )
+        log_event(
+            "plan_resumed",
+            state["plan_ref"],
+            query=state.get("original_query", ""),
+        )
         return {
             "plan_ref": state["plan_ref"],
             "iteration_count": 0,
@@ -58,13 +64,17 @@ def make_plan_node(state, config=None) -> dict:
         scope=build_scope_block(state["original_query"]),
     )
     create_questions(plan_id, questions)
+    log_event(
+        "plan_created",
+        plan_id,
+        query=state["original_query"],
+        questions=len(questions),
+    )
 
     # Pre-flight: find similar active plans (exclude the one we just created)
     from db.knowledge import find_similar_active_plans
 
-    similar = find_similar_active_plans(
-        state["original_query"], exclude_plan_id=plan_id
-    )
+    similar = find_similar_active_plans(state["original_query"], exclude_plan_id=plan_id)
 
     return {
         "plan_ref": plan_id,
@@ -89,9 +99,7 @@ def _refine_query_into_questions(query: str) -> list[dict]:
     try:
         prompt = REFINE_USER.format(query=query)
         model = config.get_chat_model(task="planning")
-        response = invoke_with_cost(
-            model, f"System: {REFINE_SYSTEM}\n\n{prompt}", task="planning"
-        )
+        response = invoke_with_cost(model, f"System: {REFINE_SYSTEM}\n\n{prompt}", task="planning")
         data = parse_json(response.content)
 
         if isinstance(data, list):

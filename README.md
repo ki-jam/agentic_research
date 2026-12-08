@@ -245,6 +245,45 @@ All settings are environment variables (or `.env` in this directory —
 
 The session ends with a cost summary; when several models were used it
 breaks calls, tokens, and $ out per model.
+
+## Audit log
+
+Every decision the graph makes is also appended to `data/audit.jsonl`
+(one JSON object per line; override the location with
+`$RESEARCH_AUDIT_PATH`). It answers "what did the agent decide, and when"
+without re-reading the DB — payloads carry counts, IDs, and choices,
+never content bodies (the DB stays the content store). The log is
+append-only and fail-safe: if it cannot be written, a one-time `[AUDIT]`
+warning is printed and the run continues unlogged.
+
+| Event | Meaning |
+|---|---|
+| `plan_created` | New plan stored (query, question count) |
+| `plan_resumed` | Session continued an existing plan (`--plan-id`) |
+| `question_selected` | Backlog picked a question (id, priority, iteration) |
+| `backlog_empty` | No open questions — the loop ended |
+| `search_executed` | Search finished (`mode: cache\|fresh`, result count, engine) |
+| `guard_evaluated` | PromptGuard scanned a batch (checked, blocked) |
+| `guard_unavailable` | One-time: guard model could not load, fail-open |
+| `findings_extracted` | Findings for a question (count, newly discovered questions) |
+| `verdicts_deterministic` | Deterministic reference check (checked, flagged ids) |
+| `verdicts_alignment` | LLM alignment check (checked, `llm_calls`, `skipped_already_checked`) |
+| `route_decided` | Consolidation chose a route (iteration, readiness, open questions) |
+| `review_command` | The human's command on the review screen |
+| `report_written` | Report saved (id, passes, citations; `no_evidence` variant) |
+| `session_cost` | Process-wide LLM cost (calls, tokens, per task) |
+
+Query with jq:
+
+```bash
+# every routing decision, in order
+jq -r 'select(.event=="route_decided") | [.ts, .route] | @tsv' data/audit.jsonl
+# the full timeline of one plan
+jq -r 'select(.plan_id=="plan_x") | [.ts, .event] | @tsv' data/audit.jsonl
+# batches the guard actually blocked
+jq -c 'select(.event=="guard_evaluated" and .blocked>0)' data/audit.jsonl
+```
+
 ## How it works
 
 ```mermaid

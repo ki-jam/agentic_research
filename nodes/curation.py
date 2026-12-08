@@ -26,6 +26,7 @@ from db.knowledge import (
 )
 from db.engine import get_db
 from nodes.consolidation import _coverage_floor_ok, _question_coverage
+from utils.audit import log_event
 from utils.llm import parse_json, invoke_with_cost
 from utils.quality import filter_quality
 from utils.scope import scope_for_plan
@@ -574,6 +575,15 @@ def curate_knowledge_node(state) -> dict:
     """
 
     response = state.get("_human_response", "continue")
+    if response:
+        # Human decision on the review screen — the one non-LLM decision
+        # in the loop, so it gets first-class audit coverage.
+        log_event(
+            "review_command",
+            state.get("plan_ref"),
+            command=response[:200],
+            iteration=state.get("iteration_count", 0),
+        )
     if not response or response == "continue":
         # "continue" at the max-iterations review must keep researching —
         # that's what the menu promises. Without this, the next

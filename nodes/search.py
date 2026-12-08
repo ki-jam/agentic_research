@@ -16,6 +16,7 @@ from config.settings import search_config
 from cache.search_cache import check_cache, store_cache
 from db.engine import get_db
 from db.knowledge import get_in_progress_question, store_raw_result, search_knowledge
+from utils.audit import log_event
 from utils.promptguard import guard_results
 
 
@@ -203,7 +204,7 @@ def search_execution_node(state) -> dict:
     if cached is not None:
         # Ingestion gate — cached entries may predate the guard, so
         # re-scan on every hit (defense in depth).
-        cached, blocked = guard_results(cached)
+        cached, blocked = guard_results(cached, plan_id=plan_id)
         if blocked:
             print(
                 f"  [GUARD] {blocked} cached result(s) blocked for possible "
@@ -233,6 +234,14 @@ def search_execution_node(state) -> dict:
             content=content,
             title=title,
             source_url=url,
+        )
+        log_event(
+            "search_executed",
+            plan_id,
+            mode="cache",
+            results=len(cached),
+            engine=engine_label,
+            question_id=question["id"],
         )
         return {}
 
@@ -357,7 +366,7 @@ def search_execution_node(state) -> dict:
     # entirely (never stored, never seen by the LLM).  Fail-open: if
     # the guard model can't load, everything passes through with a
     # one-time warning.
-    all_results, blocked = guard_results(all_results)
+    all_results, blocked = guard_results(all_results, plan_id=plan_id)
     if blocked:
         print(
             f"  [GUARD] {blocked} result(s) blocked for possible prompt "
@@ -398,6 +407,14 @@ def search_execution_node(state) -> dict:
         content=content,
         title=all_results[0].get("title", query) if all_results else query,
         source_url=all_results[0].get("url", "") if all_results else "",
+    )
+    log_event(
+        "search_executed",
+        plan_id,
+        mode="fresh",
+        results=len(all_results),
+        engine=engine_label,
+        question_id=question["id"],
     )
 
     return {}
@@ -751,7 +768,10 @@ def _discover_foundational_papers(plan_id: str, query: str, question_id: str) ->
 
     # Ingestion gate: the Exa answer is external content — scan it
     # before it can reach the DB or the extraction LLM.
-    kept, blocked = guard_results([{"title": "exa answer", "url": "", "content": answer}])
+    kept, blocked = guard_results(
+        [{"title": "exa answer", "url": "", "content": answer}],
+        plan_id=plan_id,
+    )
     if not kept:
         print(
             "  [CITATION DISCOVERY] Answer blocked by PromptGuard "
