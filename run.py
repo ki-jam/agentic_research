@@ -10,6 +10,9 @@ Usage:
     python run.py resume <plan_id|thread>  # resume a saved session
     python run.py plans                    # browse plans (pick one to inspect)
     python run.py plan <plan_id>           # show one plan's questions & reports
+    python run.py guard [dir]              # scan saved .md files for prompt injection
+                                           # (data/ by default; ingestion-time scanning
+                                           # of web results happens automatically)
     python run.py backlog [plan_id]        # review & re-prioritize open questions
     python run.py results [plan_id]        # browse findings & knowledge entries
     python run.py report [plan_id]         # read saved reports
@@ -60,6 +63,7 @@ _SUBCOMMANDS = frozenset(
         "report",
         "stats",
         "models",
+        "guard",
     }
 )
 
@@ -71,9 +75,7 @@ def resolve_thread_id(ref: str) -> str:
     """Map a plan ID to its LangGraph thread_id; pass raw thread IDs through."""
     try:
         with get_db() as conn:
-            row = conn.execute(
-                "SELECT thread_id FROM plans WHERE id = ?", (ref,)
-            ).fetchone()
+            row = conn.execute("SELECT thread_id FROM plans WHERE id = ?", (ref,)).fetchone()
         if row and row["thread_id"]:
             return row["thread_id"]
     except sqlite3.Error:
@@ -171,9 +173,7 @@ def _local_endpoint_reachable(base_url: str, timeout: float = 2.0) -> bool:
     import urllib.request
 
     try:
-        with urllib.request.urlopen(
-            base_url.rstrip("/") + "/models", timeout=timeout
-        ) as r:
+        with urllib.request.urlopen(base_url.rstrip("/") + "/models", timeout=timeout) as r:
             return 200 <= r.status < 300
     except Exception:
         return False
@@ -190,7 +190,9 @@ def _print_effective_config() -> None:
     """
     print(theme.section("Effective config"))
     try:
-        default = f"{config.provider}/{getattr(config, f'{config.provider}_model', config.local_model)}"
+        default = (
+            f"{config.provider}/{getattr(config, f'{config.provider}_model', config.local_model)}"
+        )
         overrides = []
         for step in ("planning", "extraction", "curation", "report"):
             provider, model = resolve_step_model(step)
@@ -205,11 +207,7 @@ def _print_effective_config() -> None:
     else:
         print(f"    model:      {default} (all steps)")
     citations = "on" if search_config.enable_citation_discovery else "off"
-    cache = (
-        "never"
-        if search_config.cache_ttl_days == 0
-        else f"{search_config.cache_ttl_days}d"
-    )
+    cache = "never" if search_config.cache_ttl_days == 0 else f"{search_config.cache_ttl_days}d"
     print(
         f"    search:     primary={search_config.primary}  arxiv={search_config.force_arxiv}  "
         f"github={search_config.force_github}  citations={citations}  cache={cache}"
@@ -258,11 +256,7 @@ def _print_curation_output(updates: dict):
                 print(theme.dim(f"\n  [DISCARDED] {f.get('summary', '')[:100]}"))
                 print(f"             Q: {f.get('source_question', '')[:70]}")
         if display.get("contradictions"):
-            print(
-                theme.yellow(
-                    f"\n  ── Contradictions ({len(display['contradictions'])}) ──"
-                )
-            )
+            print(theme.yellow(f"\n  ── Contradictions ({len(display['contradictions'])}) ──"))
             for c in display["contradictions"]:
                 print(f"\n  [{c.get('finding_a')}] vs [{c.get('finding_b')}]")
                 print(f"    {c.get('explanation', '')[:150]}")
@@ -292,11 +286,7 @@ def _print_event(event: dict, ctx: dict):
             print(theme.green(f"  Plan created: {ctx['plan_ref']}"))
             similar = updates.get("_similar_plans", [])
             if similar:
-                print(
-                    theme.yellow(
-                        f"\n  WARNING: {len(similar)} similar active plan(s) found:"
-                    )
-                )
+                print(theme.yellow(f"\n  WARNING: {len(similar)} similar active plan(s) found:"))
                 for s in similar:
                     status = (
                         f"{s['resolved_count']} resolved, "
@@ -309,11 +299,7 @@ def _print_event(event: dict, ctx: dict):
             # manage_backlog_node returns {} — the pick is a DB side
             # effect — so look the chosen question up to show what this
             # iteration will work on.
-            q = (
-                get_in_progress_question(ctx["plan_ref"])
-                if ctx.get("plan_ref")
-                else None
-            )
+            q = get_in_progress_question(ctx["plan_ref"]) if ctx.get("plan_ref") else None
             if q:
                 print(f"  {theme.cyan('Question:')} {q['question'][:100]}")
             else:
@@ -352,11 +338,7 @@ def _print_event(event: dict, ctx: dict):
 def _run_new_session(query: str, plan_id: str = "") -> None:
     """Start (or continue) a research session and drive it to completion."""
     model_name = getattr(config, f"{config.provider}_model", config.local_model)
-    print(
-        theme.header(
-            "Research Agent", f"Provider: {config.provider} · Model: {model_name}"
-        )
-    )
+    print(theme.header("Research Agent", f"Provider: {config.provider} · Model: {model_name}"))
     _print_effective_config()
 
     init_db()
@@ -365,9 +347,7 @@ def _run_new_session(query: str, plan_id: str = "") -> None:
     if plan_id:
         # Continue an existing plan (skip planning)
         with get_db() as conn:
-            row = conn.execute(
-                "SELECT query FROM plans WHERE id = ?", (plan_id,)
-            ).fetchone()
+            row = conn.execute("SELECT query FROM plans WHERE id = ?", (plan_id,)).fetchone()
         if not row:
             print(theme.yellow(f"Plan {plan_id!r} not found. Exiting."))
             sys.exit(1)
@@ -429,18 +409,11 @@ def _run_resume(ref: str) -> None:
         print(theme.header("Plan already finished", thread_id))
         print(theme.yellow("  Nothing to resume — this plan already reached the end."))
         print("  What you can do:")
+        print("    Read the report:           " + theme.cyan(f"python run.py report {plan_id}"))
         print(
-            "    Read the report:           "
-            + theme.cyan(f"python run.py report {plan_id}")
+            "    Restart the research loop: " + theme.cyan(f"python run.py ask --plan-id {plan_id}")
         )
-        print(
-            "    Restart the research loop: "
-            + theme.cyan(f"python run.py ask --plan-id {plan_id}")
-        )
-        print(
-            "    Start a new plan:          "
-            + theme.cyan('python run.py ask "your query"')
-        )
+        print("    Start a new plan:          " + theme.cyan('python run.py ask "your query"'))
         return
 
     print(theme.header("Resuming session", thread_id))
@@ -458,21 +431,44 @@ def _run_resume(ref: str) -> None:
             input_obj = Command(resume=response)
         else:
             # Crashed mid-node: continue from the checkpoint.
-            print(
-                theme.dim(
-                    "  Session crashed mid-node — continuing from the last checkpoint."
-                )
-            )
+            print(theme.dim("  Session crashed mid-node — continuing from the last checkpoint."))
             input_obj = None
         run_loop(app, input_obj, cfg)
     except (KeyboardInterrupt, EOFError):
-        print(
-            f"\n\nInterrupted. Resume later with:\n  python run.py resume {thread_id}"
-        )
+        print(f"\n\nInterrupted. Resume later with:\n  python run.py resume {thread_id}")
         sys.exit(130)
 
 
 # ── Interactive menu ───────────────────────────────────────────────
+
+
+def _run_guard(dir_override: str | None) -> None:
+    """Scan downloaded documents for prompt injection.
+
+    Uses `meta-llama/Prompt-Guard-86M` (via transformers).  Scans the
+    data/ directory by default or a user-supplied path.
+    """
+    if dir_override:
+        import os
+
+        if not os.path.isdir(dir_override):
+            print(theme.yellow(f"Directory not found: {dir_override}"))
+            sys.exit(2)
+        target = dir_override
+    else:
+        from config.settings import paths_config
+
+        target = paths_config.base_dir
+
+    try:
+        from utils.promptguard import scan_documents_report
+
+        scan_documents_report(target)
+    except ImportError as e:
+        print(theme.yellow(f"PromptGuard unavailable: {e}"))
+        print("  Install with: pip install transformers")
+        sys.exit(1)
+
 
 _MENU = """
   1) New research   — ask a question and start a session
@@ -529,9 +525,7 @@ def _add_run_options(parser: argparse.ArgumentParser) -> None:
         help="LLM provider (overrides config)",
     )
     parser.add_argument("--model", default=None, help="Model name (provider-specific)")
-    parser.add_argument(
-        "--max-iterations", type=int, default=None, help="Max research iterations"
-    )
+    parser.add_argument("--max-iterations", type=int, default=None, help="Max research iterations")
     parser.add_argument(
         "--plan-id",
         default=None,
@@ -621,6 +615,9 @@ def main(argv=None):
         if sub == "models":
             ui_views.show_models()
             return
+        if sub == "guard":
+            _run_guard(rest[0] if rest else None)
+            return
 
     if not argv:
         _interactive_menu()
@@ -628,9 +625,7 @@ def main(argv=None):
 
     # ── Legacy form: run.py "query" [--flags] / run.py --resume <id> ──
     parser = argparse.ArgumentParser(description="Research Agent Workflow")
-    parser.add_argument(
-        "query", nargs="*", help="Research query (unquoted words are joined)"
-    )
+    parser.add_argument("query", nargs="*", help="Research query (unquoted words are joined)")
     _add_run_options(parser)
     parser.add_argument(
         "--resume", default=None, help="Resume a saved session by plan ID or thread ID"

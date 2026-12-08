@@ -2,10 +2,26 @@
 Workflow assembly — wire all nodes into a LangGraph StateGraph.
 
 Flow:
-  START → planning → backlog → search → extraction → consolidation
-  consolidation → {backlog (loop), prepare_review, write_findings}
+  START → planning → backlog → search → extraction → verify_findings
+  verify_findings → verify_alignment → consolidation
+  consolidation → {backlog (loop), prepare_review, write_findings,
+                   write_findings_no_evidence}
   prepare_review → human_review → curation → consolidation (loop)
-  write_findings → END
+  write_findings → END, write_findings_no_evidence → END
+
+Verification:
+  Two-phase quality gate after extraction:
+  (1) verify_findings — deterministic reference validation (fact support
+      against the raw source: n-gram overlap, keyword matching, entity
+      comparison).  Free, runs on every finding every iteration, and
+      MERGES into the existing verdicts (it never wipes the LLM fields).
+  (2) verify_alignment — LLM counterfactual check: "If this reference
+      didn't exist, would the finding still make sense?"  Verify-once:
+      a successful check stamps the finding (llm_checked) and later
+      iterations skip it, so LLM verification cost grows linearly with
+      findings.  An LLM failure leaves the finding unstamped (retried
+      next iteration) and never blocks the pipeline.
+  Flagged findings appear on the review screen for human review.
 
 Persistence:
   build_app() compiles with a SQLite checkpointer by default, so sessions
@@ -23,6 +39,7 @@ from nodes.planning import make_plan_node
 from nodes.backlog import manage_backlog_node
 from nodes.search import search_execution_node
 from nodes.extraction import extract_and_verify_node
+from nodes.verification import verify_findings_node, verify_alignment_node
 from nodes.consolidation import consolidation_node
 from nodes.curation import (
     prepare_review_node,
@@ -54,8 +71,7 @@ def build_question_section(plan_id: str, query: str) -> str:
 
     with get_db() as conn:
         qrows = conn.execute(
-            "SELECT question, status FROM questions WHERE plan_id = ? "
-            "ORDER BY created_at, id",
+            "SELECT question, status FROM questions WHERE plan_id = ? ORDER BY created_at, id",
             (plan_id,),
         ).fetchall()
     if not qrows:
@@ -272,9 +288,7 @@ def _write_findings_node(state) -> dict:
     # → low); ties keep DB order (newest first).
     priority_of: dict[str, int] = {}
     with get_db() as conn:
-        for row in conn.execute(
-            "SELECT id, priority FROM questions WHERE plan_id = ?", (plan_id,)
-        ):
+        for row in conn.execute("SELECT id, priority FROM questions WHERE plan_id = ?", (plan_id,)):
             priority_of[row[0]] = {"high": 0, "medium": 1, "low": 2}.get(row[1], 1)
 
     def _rank(f):
@@ -296,9 +310,7 @@ def _write_findings_node(state) -> dict:
             raw_questions = plan.get("questions", [])
             if isinstance(raw_questions, str):
                 raw_questions = json.loads(raw_questions)
-            questions_text = "\n".join(
-                f"- {q.get('question', '')}" for q in raw_questions
-            )
+            questions_text = "\n".join(f"- {q.get('question', '')}" for q in raw_questions)
         except (json.JSONDecodeError, AttributeError):
             pass
 
@@ -324,11 +336,7 @@ def _write_findings_node(state) -> dict:
         # so it gets its own larger output budget.
         model = config.get_chat_model(task="report", max_tokens=32768)
         response = invoke_with_cost(model, f"{system}\n\n{user}", task="report")
-        content = (
-            response.content
-            if isinstance(response.content, str)
-            else str(response.content)
-        )
+        content = response.content if isinstance(response.content, str) else str(response.content)
         # Empty or whitespace-only content does not raise — treat it as a
         # failure so the fallback engages instead of persisting a bodyless
         # report silently.
@@ -374,10 +382,7 @@ def _write_findings_node(state) -> dict:
         pass2_exc: Exception | None = None
         for attempt in range(1, 3):
             try:
-                print(
-                    f"  [REPORT] Pass 2: merging in {len(pass2_findings)} "
-                    "remaining findings…"
-                )
+                print(f"  [REPORT] Pass 2: merging in {len(pass2_findings)} remaining findings…")
                 report_text = _call_report_llm(
                     REPORT_SYSTEM,
                     REPORT_PASS2.format(
@@ -441,22 +446,14 @@ def _write_findings_node(state) -> dict:
             matrix_lines.append("| Source | Facts | Status |")
             matrix_lines.append("|--------|-------|--------|")
             for entry in coverage:
-                status = (
-                    "✅"
-                    if entry["fact_count"] >= min_sources
-                    else "⚠️ under-represented"
-                )
+                status = "✅" if entry["fact_count"] >= min_sources else "⚠️ under-represented"
                 # Truncate URL for display
                 short_url = (
                     entry["source_url"][:60] + "..."
                     if len(entry["source_url"]) > 60
                     else entry["source_url"]
                 )
-                title = (
-                    entry["source_title"][:40]
-                    if entry["source_title"]
-                    else "(no title)"
-                )
+                title = entry["source_title"][:40] if entry["source_title"] else "(no title)"
                 matrix_lines.append(
                     f"| [{title}]({short_url}) | {entry['fact_count']} | {status} |"
                 )
@@ -579,9 +576,7 @@ def _write_findings_no_evidence_node(state) -> dict:
 
     from db.knowledge import report_quality_gate
 
-    gate = (
-        report_quality_gate(plan_id) if plan_id else {"reason": "unknown", "stats": {}}
-    )
+    gate = report_quality_gate(plan_id) if plan_id else {"reason": "unknown", "stats": {}}
     stats = gate.get("stats", {})
 
     reason_map = {
@@ -597,14 +592,14 @@ def _write_findings_no_evidence_node(state) -> dict:
             "but did not locate any relevant content. Consider refining your query."
         ),
     }
-    reason_text = reason_map.get(
-        gate.get("reason", "unknown"), reason_map["insufficient_evidence"]
-    )
+    reason_text = reason_map.get(gate.get("reason", "unknown"), reason_map["insufficient_evidence"])
 
     report_text = f"# Research Report: {query}\n\n"
     report_text += f"> **Note:** {reason_text}\n\n"
     report_text += "## Summary\n"
-    report_text += f"- Total questions: {stats.get('resolved_questions', 0) + stats.get('discarded', 0)}\n"
+    report_text += (
+        f"- Total questions: {stats.get('resolved_questions', 0) + stats.get('discarded', 0)}\n"
+    )
     report_text += f"- Valid findings: {stats.get('valid_findings', 0)}\n"
     report_text += f"- Discarded (generic): {stats.get('discarded', 0)}\n"
     report_text += f"- Sources searched: {stats.get('sources', 0)}\n"
@@ -656,6 +651,8 @@ workflow.add_node("make_plan", make_plan_node)
 workflow.add_node("manage_backlog", manage_backlog_node)
 workflow.add_node("search_execution", search_execution_node)
 workflow.add_node("extract_and_verify", extract_and_verify_node)
+workflow.add_node("verify_findings", verify_findings_node)
+workflow.add_node("verify_alignment", verify_alignment_node)
 workflow.add_node("consolidation", consolidation_node)
 workflow.add_node("prepare_review", prepare_review_node)
 workflow.add_node("human_review_interrupt", human_review_interrupt)
@@ -668,7 +665,9 @@ workflow.add_edge(START, "make_plan")
 workflow.add_edge("make_plan", "manage_backlog")
 workflow.add_edge("manage_backlog", "search_execution")
 workflow.add_edge("search_execution", "extract_and_verify")
-workflow.add_edge("extract_and_verify", "consolidation")
+workflow.add_edge("extract_and_verify", "verify_findings")
+workflow.add_edge("verify_findings", "verify_alignment")
+workflow.add_edge("verify_alignment", "consolidation")
 
 # Conditional routing from consolidation
 workflow.add_conditional_edges(
@@ -696,6 +695,7 @@ workflow.add_conditional_edges(
 )
 
 workflow.add_edge("write_findings", END)
+workflow.add_edge("write_findings_no_evidence", END)
 
 
 def build_app(checkpointer: Optional[object] = None):

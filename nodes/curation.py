@@ -176,8 +176,7 @@ def _llm_dedup_open_questions(plan_id: str) -> list[dict]:
 
         open_text = "\n".join(f"- id: {r['id']} — {r['question']}" for r in open_rows)
         resolved_text = (
-            "\n".join(f"- id: {r['id']} — {r['question']}" for r in resolved_rows)
-            or "(none)"
+            "\n".join(f"- id: {r['id']} — {r['question']}" for r in resolved_rows) or "(none)"
         )
 
         prompt = f"""You are deduplicating a list of open research questions.
@@ -238,9 +237,7 @@ Rules:
 
         to_discard: set[str] = set()
         for root, members in components.items():
-            if root in anchored_resolved or any(
-                m in anchored_resolved for m in members
-            ):
+            if root in anchored_resolved or any(m in anchored_resolved for m in members):
                 to_discard.update(members)
                 continue
             if len(members) > 1:
@@ -317,9 +314,7 @@ def _generate_curation_recommendations(state, raw_entries, findings) -> list:
         )
 
         model = config.get_chat_model(task="curation")
-        response = invoke_with_cost(
-            model, f"{CURATE_SYSTEM}\n\n{prompt}", task="curation"
-        )
+        response = invoke_with_cost(model, f"{CURATE_SYSTEM}\n\n{prompt}", task="curation")
         data = parse_json(response.content)
         if isinstance(data, list):
             return data
@@ -447,9 +442,7 @@ def prepare_review_node(state) -> dict:
     valid_findings, discarded_findings = filter_quality(all_findings)
 
     # ── Contradiction detection ──
-    contradictions, contradiction_questions = _detect_contradictions(
-        valid_findings, plan_id
-    )
+    contradictions, contradiction_questions = _detect_contradictions(valid_findings, plan_id)
 
     # ── Stats ──
     stats = get_stats()
@@ -461,6 +454,12 @@ def prepare_review_node(state) -> dict:
                 (plan_id,),
             ).fetchall()
         question_stats = {row["status"]: row["count"] for row in rows}
+
+    # ── Verification verdicts ──
+    # Pull per-finding verification results so the review screen can flag
+    # findings that may be hallucinated or misattributed.
+    verification = state.get("_verification", {})
+    flagged_findings = [{"id": fid, **v} for fid, v in verification.items() if v.get("flagged")]
 
     # ── Open questions: pending + failed (for interim analysis) ──
     open_questions = []
@@ -476,9 +475,7 @@ def prepare_review_node(state) -> dict:
         open_questions = [dict(r) for r in rows]
 
     # ── LLM curation recommendations ──
-    recommendations = _generate_curation_recommendations(
-        state, raw_entries, valid_findings
-    )
+    recommendations = _generate_curation_recommendations(state, raw_entries, valid_findings)
 
     quality = state.get("_quality", {})
 
@@ -507,6 +504,21 @@ def prepare_review_node(state) -> dict:
         "llm_dedup": llm_dedup,
         "open_questions": open_questions[:10],
         "quality": quality,
+        "verification": {
+            "flagged_count": len(flagged_findings),
+            "total_checked": len(verification),
+            "flagged": [
+                {
+                    "id": v.get("id", ""),
+                    "reference_valid": v.get("reference_valid"),
+                    "aligned": v.get("aligned"),
+                    "specific_to_reference": v.get("specific_to_reference"),
+                    "reference_reason": v.get("reference_reason", "")[:120],
+                    "alignment_reason": v.get("alignment_reason", "")[:120],
+                }
+                for v in flagged_findings[:10]
+            ],
+        },
         "recommendations": [
             {
                 "id": r.get("id", ""),

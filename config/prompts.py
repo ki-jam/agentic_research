@@ -167,6 +167,32 @@ If the content does not address the question, return [].
 """
 
 
+# ── Verification Prompts ────────────────────────────────────────────
+
+# System prompt for the counterfactual alignment check (verify_alignment
+# node).  It must NOT reuse EXTRACTION_SYSTEM — that prompt instructs the
+# model to extract findings, which biases the verdict toward "yes, this
+# looks like a finding" instead of a neutral audit of source support.
+VERIFICATION_SYSTEM = """You are a verification auditor for a research pipeline.
+
+You are NOT extracting findings and NOT writing a report. Your only job is
+to judge a single research finding against the single source reference it
+claims to come from.
+
+Judge strictly and only from the provided reference content:
+- Do not use outside knowledge.
+- Do not improve or rephrase the finding — audit it as written.
+- Do not decide whether the claim is true in the real world; decide only
+  whether THIS reference supports it and whether the finding is specific
+  to this reference (names, numbers, methods) rather than a generic
+  claim that could be true without it.
+
+Be conservative: when in doubt, say the finding is aligned only if the
+reference clearly supports it.
+
+Return ONLY valid JSON exactly in the format the task specifies."""
+
+
 # ── Report Writing Prompts ──────────────────────────────────────────
 
 REPORT_SYSTEM = """You are writing a comprehensive research report. Use the provided

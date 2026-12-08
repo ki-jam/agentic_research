@@ -7,3 +7,5 @@ python-dotenv>=1.0
 pytest>=8.0
 arxiv>=2.1
 playwright>=1.40
+# Optional: promptguard (for `python run.py guard` to scan documents)
+# transformers>=4.0

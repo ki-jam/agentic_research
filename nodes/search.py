@@ -16,6 +16,7 @@ from config.settings import search_config
 from cache.search_cache import check_cache, store_cache
 from db.engine import get_db
 from db.knowledge import get_in_progress_question, store_raw_result, search_knowledge
+from utils.promptguard import guard_results
 
 
 # Domains exempt from the per-domain cap. The cap exists to stop one
@@ -151,9 +152,7 @@ def search_execution_node(state) -> dict:
             _discover_foundational_papers(plan_id, query, question["id"])
             print("  [CITATION DISCOVERY] Foundational papers searched")
         else:
-            print(
-                "  [CITATION DISCOVERY] Skipped (this plan already has citation results)"
-            )
+            print("  [CITATION DISCOVERY] Skipped (this plan already has citation results)")
 
     # ── 1. Routing decision — web / arXiv / both (+ GitHub leg) ───
     # Tiered, word-boundary-aware science detection plus the OSS
@@ -202,17 +201,23 @@ def search_execution_node(state) -> dict:
         cache_key += f"||{github_q}"
     cached = check_cache(cache_key)
     if cached is not None:
+        # Ingestion gate — cached entries may predate the guard, so
+        # re-scan on every hit (defense in depth).
+        cached, blocked = guard_results(cached)
+        if blocked:
+            print(
+                f"  [GUARD] {blocked} cached result(s) blocked for possible "
+                "prompt injection (not stored, not sent to LLM)"
+            )
         content = _format_results(cached)
-        title = cached[0].get("title", query)
-        url = cached[0].get("url", "")
+        title = cached[0].get("title", query) if cached else query
+        url = cached[0].get("url", "") if cached else ""
         engine_label = f"{primary} (cached)"
         if search_arxiv and primary != "arxiv":
             engine_label += "+arxiv"
         if search_github:
             engine_label += "+github"
-        print(
-            f"  [CACHE HIT] {query[:60]} → {len(cached)} results cached from {engine_label}"
-        )
+        print(f"  [CACHE HIT] {query[:60]} → {len(cached)} results cached from {engine_label}")
         # Prepend KB hits so the cached path matches the fresh path.
         kb_prefix = _kb_hits_text(kb_hits)
         if kb_prefix:
@@ -346,6 +351,19 @@ def search_execution_node(state) -> dict:
     # whatever slots were left.
     all_results = _enforce_domain_cap(all_results)
 
+    # ── 8.5. PromptGuard ingestion gate ───────────────────────────
+    # External content is scanned BEFORE it is cached, stored in the
+    # DB, or sent to the extraction LLM.  Flagged results are dropped
+    # entirely (never stored, never seen by the LLM).  Fail-open: if
+    # the guard model can't load, everything passes through with a
+    # one-time warning.
+    all_results, blocked = guard_results(all_results)
+    if blocked:
+        print(
+            f"  [GUARD] {blocked} result(s) blocked for possible prompt "
+            "injection (not cached, not stored, not sent to LLM)"
+        )
+
     # ── 9. Store in SQLite cache ────────────────────────────────
     # Label reflects what actually produced content: the primary engine,
     # plus "+arxiv" when arXiv results were merged in — either via the
@@ -426,9 +444,7 @@ def _search_brave(query: str) -> list[dict]:
     """Search via Brave Search API."""
     if not search_config.brave_api_key:
         return []
-    url = (
-        f"https://api.search.brave.com/res/v1/web/search?q={urllib.parse.quote(query)}"
-    )
+    url = f"https://api.search.brave.com/res/v1/web/search?q={urllib.parse.quote(query)}"
     req = urllib.request.Request(
         url,
         headers={
@@ -618,9 +634,7 @@ def _parse_papers_from_answer(answer: str) -> list[tuple[str, str]]:
 
     # Two-step: find arXiv ID first, then extract title before it
     # arXiv reference: (arXiv:DDDD.DDDDD) or [arXiv:DDDD.DDDDD]
-    arxiv_ref_pattern = re.compile(
-        r"[([{\s]arXiv:\s*(\d{4}\.\d{4,5})(?:v\d+)?\s*[})\]]"
-    )
+    arxiv_ref_pattern = re.compile(r"[([{\s]arXiv:\s*(\d{4}\.\d{4,5})(?:v\d+)?\s*[})\]]")
 
     for line in answer.split("\n"):
         stripped = line.strip()
@@ -638,9 +652,7 @@ def _parse_papers_from_answer(answer: str) -> list[tuple[str, str]]:
                 title = stripped[: m.start()].strip()
                 # Clean up: remove leading prose fragments (not trailing!)
                 # e.g., "was introduced in the paper DeepSeekMath..." → keep "DeepSeekMath..."
-                title = re.sub(
-                    r"^.*?\bin the paper \b", "", title, flags=re.IGNORECASE
-                ).strip()
+                title = re.sub(r"^.*?\bin the paper \b", "", title, flags=re.IGNORECASE).strip()
                 title = re.sub(
                     r"^.*?\b(?:was introduced|introduced|foundational paper)\b\s*[:\s]",
                     "",
@@ -659,9 +671,7 @@ def _parse_papers_from_answer(answer: str) -> list[tuple[str, str]]:
 
     # Fallback: simple arXiv ID extraction
     if not papers:
-        arxiv_pattern = re.compile(
-            r"(?:arXiv[:\s]*|arxiv\.org/abs/)(\d{4}\.\d{4,5})(?:v\d+)?"
-        )
+        arxiv_pattern = re.compile(r"(?:arXiv[:\s]*|arxiv\.org/abs/)(\d{4}\.\d{4,5})(?:v\d+)?")
         for line in answer.split("\n"):
             matches = arxiv_pattern.findall(line.strip())
             if matches:
@@ -693,9 +703,7 @@ def _search_exa_for_papers(titles: list[str], limit: int = 10) -> list[dict]:
     def _search_one(title: str) -> list[dict]:
         """Search Exa for a single paper title."""
         try:
-            search_results = client.search(
-                title, num_results=2, contents={"text": True}
-            )
+            search_results = client.search(title, num_results=2, contents={"text": True})
             return [
                 {
                     "title": r.title or url.split("/")[-1] or r.id,
@@ -711,9 +719,7 @@ def _search_exa_for_papers(titles: list[str], limit: int = 10) -> list[dict]:
     # Parallelize: up to 10 titles → 10 sequential HTTP calls → threaded
     all_results: list[list[dict]] = []
     with ThreadPoolExecutor(max_workers=min(limit, 10)) as pool:
-        futures = {
-            i: pool.submit(_search_one, title) for i, title in enumerate(titles[:limit])
-        }
+        futures = {i: pool.submit(_search_one, title) for i, title in enumerate(titles[:limit])}
         for i in range(len(futures)):
             all_results.append(futures[i].result())
 
@@ -743,6 +749,16 @@ def _discover_foundational_papers(plan_id: str, query: str, question_id: str) ->
         print("  [CITATION DISCOVERY] No answer returned from Exa API")
         return
 
+    # Ingestion gate: the Exa answer is external content — scan it
+    # before it can reach the DB or the extraction LLM.
+    kept, blocked = guard_results([{"title": "exa answer", "url": "", "content": answer}])
+    if not kept:
+        print(
+            "  [CITATION DISCOVERY] Answer blocked by PromptGuard "
+            "(possible prompt injection) — nothing stored"
+        )
+        return
+
     papers = _parse_papers_from_answer(answer)
     if not papers:
         print(
@@ -758,9 +774,7 @@ def _discover_foundational_papers(plan_id: str, query: str, question_id: str) ->
             title=f"Foundational papers for: {query[:50]}",
             source_url="",
         )
-        print(
-            f"  [CITATION DISCOVERY] Stored raw answer for extraction ({len(answer)} chars)"
-        )
+        print(f"  [CITATION DISCOVERY] Stored raw answer for extraction ({len(answer)} chars)")
         return
 
     # Search Exa for each discovered paper to get full content
@@ -772,6 +786,15 @@ def _discover_foundational_papers(plan_id: str, query: str, question_id: str) ->
 
     # Get full content for these papers
     papers_data = _search_exa_for_papers([t for t, _ in papers])
+
+    # Ingestion gate for the fetched paper content too.
+    if papers_data:
+        papers_data, blocked = guard_results(papers_data)
+        if blocked:
+            print(
+                f"  [CITATION DISCOVERY] {blocked} paper(s) blocked by "
+                "PromptGuard (possible prompt injection)"
+            )
 
     if papers_data:
         # Store as a single raw result (citations are metadata, not extracted findings)
@@ -797,6 +820,4 @@ def _discover_foundational_papers(plan_id: str, query: str, question_id: str) ->
             title=f"Foundational papers for: {query[:50]}",
             source_url="",
         )
-        print(
-            f"  [CITATION DISCOVERY] Stored raw answer for extraction ({len(answer)} chars)"
-        )
+        print(f"  [CITATION DISCOVERY] Stored raw answer for extraction ({len(answer)} chars)")

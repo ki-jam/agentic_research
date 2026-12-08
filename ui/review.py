@@ -42,11 +42,7 @@ def render_review(payload: dict) -> None:
                 parts.append(f"{by_status[st]} {st}")
         print("  " + theme.cyan("Library: ") + ", ".join(parts))
     if qp:
-        print(
-            "  "
-            + theme.cyan("Questions: ")
-            + ", ".join(f"{v} {k}" for k, v in qp.items())
-        )
+        print("  " + theme.cyan("Questions: ") + ", ".join(f"{v} {k}" for k, v in qp.items()))
 
     open_q = payload.get("open_questions") or []
     if open_q:
@@ -68,13 +64,45 @@ def render_review(payload: dict) -> None:
     if n_contra:
         print("  " + theme.yellow(f"Contradictions: {n_contra} pair(s) flagged"))
 
+    # Verification results — flagged findings that may be hallucinated or
+    # misattributed (from the verifier nodes).
+    verification = payload.get("verification") or {}
+    n_flagged = verification.get("flagged_count", 0)
+    if n_flagged:
+        print(
+            "  "
+            + theme.yellow(
+                f"Verification: {n_flagged} finding(s) flagged "
+                f"({verification.get('total_checked', 0)} checked)"
+            )
+        )
+        for vf in verification.get("flagged", [])[:5]:
+            ref_ok = vf.get("reference_valid")
+            align_ok = vf.get("aligned")
+            counterfactual_ok = vf.get("specific_to_reference")
+            badges = []
+            if ref_ok is not None:
+                badges.append("ref" if ref_ok else theme.red("ref✗"))
+            if align_ok is not None:
+                badges.append("align" if align_ok else theme.red("align✗"))
+            if counterfactual_ok is not None:
+                badges.append("cf" if counterfactual_ok else theme.red("cf✗"))
+            else:
+                badges.append(theme.dim("cf?"))
+            reason = (vf.get("alignment_reason") or vf.get("reference_reason") or "")[:60]
+            print(
+                f"    {theme.yellow('⚠ ')}"
+                f"{vf.get('id', '?')}  {', '.join(badges)}"
+                f"  {theme.dim(reason)}"
+            )
+        if len(verification.get("flagged", [])) > 5:
+            print(f"    ... and {n_flagged - 5} more flagged finding(s)")
+
     recs = payload.get("recommendations") or []
     if recs:
         print(theme.section("Curation recommendations"))
         for r in recs[:10]:
-            reason = (
-                f"  {theme.dim(r.get('reason', '')[:80])}" if r.get("reason") else ""
-            )
+            reason = f"  {theme.dim(r.get('reason', '')[:80])}" if r.get("reason") else ""
             print(
                 f"  {theme.status_badge(r.get('action', 'keep'), width=6)} "
                 f"{r.get('id', '?')}{reason}"
@@ -85,9 +113,7 @@ def render_review(payload: dict) -> None:
         print(theme.section("Raw entries (curate <id> / discard <id> / tag <id> <t>)"))
         for e in raws[:10]:
             tags = (
-                f" {theme.dim('(' + ', '.join(e.get('tags', [])) + ')')}"
-                if e.get("tags")
-                else ""
+                f" {theme.dim('(' + ', '.join(e.get('tags', [])) + ')')}" if e.get("tags") else ""
             )
             print(f"  {e.get('id', '?')}: {e.get('title', 'Untitled')[:60]}{tags}")
 
@@ -178,9 +204,7 @@ def ask_review_response(payload: dict, input_fn=None) -> str:
         line = input_fn(theme.prompt("Your command> "))
         command = parse_review_input(line)
         if command is None:
-            print(
-                theme.yellow(f"  Unknown command: {line.strip()!r} — type ? for help.")
-            )
+            print(theme.yellow(f"  Unknown command: {line.strip()!r} — type ? for help."))
             continue
         if command == "help":
             print_review_help()

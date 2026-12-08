@@ -71,3 +71,11 @@ class ResearchState(TypedDict, total=False):
     # (curate_knowledge_node); consumed by the router, which sends the graph
     # back to manage_backlog so the user can choose a different path.
     _rewind_from: int | None
+
+    # Per-finding verification verdicts, written by the two verify nodes.
+    # verify_findings (deterministic fact support) runs every iteration and
+    # MERGES into this dict (preserving LLM fields); verify_alignment (LLM
+    # counterfactual) runs once per finding — the llm_checked stamp marks
+    # findings it has already judged.  Consumed by prepare_review to flag
+    # potentially hallucinated/misattributed findings on the review screen.
+    _verification: dict

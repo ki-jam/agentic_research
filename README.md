@@ -127,6 +127,7 @@ All browsers exit on `q` (Ctrl-C works too); `r` refreshes.
 |---|---|
 | `python run.py plans` | All plans with progress; pick one to see its questions and saved reports |
 | `python run.py plan <id>` | One plan's questions and reports |
+| `python run.py guard [dir]` | Manually scan saved markdown (data/ by default) for prompt injection with `meta-llama/Prompt-Guard-86M` — web results are already scanned automatically at ingestion |
 | `python run.py backlog [plan_id]` | Shape the open-question queue without running the graph: `up 3`, `down 2`, `set 2 high`, `add <text>`, `drop 1`, `retry 4` |
 | `python run.py results [plan_id]` | Findings (marked valid or discarded) plus knowledge entries; pick one for full detail |
 | `python run.py report [plan_id]` | Saved reports, newest first |
@@ -244,7 +245,6 @@ All settings are environment variables (or `.env` in this directory —
 
 The session ends with a cost summary; when several models were used it
 breaks calls, tokens, and $ out per model.
-
 ## How it works
 
 ```mermaid
@@ -253,7 +253,9 @@ flowchart TD
     make_plan --> backlog["manage_backlog<br/>pick the next open question"]
     backlog --> search["search_execution<br/>web + arXiv + GitHub (cache-aware)"]
     search --> extract["extract_and_verify<br/>structured findings"]
-    extract --> consol["consolidation<br/>progress, readiness, quality gate"]
+    extract --> verify_find["verify_findings<br/>deterministic fact-support check"]
+    verify_find --> verify_align["verify_alignment<br/>LLM counterfactual (verify-once)"]
+    verify_align --> consol["consolidation<br/>progress, readiness, quality gate"]
 
     consol -->|"keep researching · rewind"| backlog
     consol -->|"review pause · max iterations"| review["prepare_review<br/>analysis (computed once)"]
@@ -270,10 +272,11 @@ flowchart TD
 ```
 
 Each iteration picks the highest-priority open question, searches for it
-(cache-aware), extracts structured findings, and consolidates progress.
-If the research is ready but the question bank isn't fully resolved, the
-session goes to a human review (interim report) instead of stopping
-silently — `stop` there writes the report anyway.
+(cache-aware), extracts structured findings, **verifies them against their
+source references**, and consolidates progress.  If the research is ready
+but the question bank isn't fully resolved, the session goes to a human
+review (interim report) instead of stopping silently — `stop` there writes
+the report anyway.
 Notable behaviors:
 
 - **Multi-engine search, routed per question** — Exa/Brave web search,
@@ -296,6 +299,21 @@ Notable behaviors:
 - **Self-correction** — coverage gaps from the readiness check are
   promoted back into the question bank, so the loop addresses them
   instead of spinning.
+- **PromptGuard** — every web/arXiv/GitHub result (including cached
+  entries and citation-discovery answers) is scanned for prompt injection
+  by `meta-llama/Prompt-Guard-86M` *before* it is stored in the DB or sent
+  to the extraction LLM; flagged results are dropped entirely.  The model
+  is gated on HuggingFace — set `HF_TOKEN` to activate the gate; without a
+  loadable model it fails open with a one-time warning.  `python run.py
+  guard [dir]` additionally scans saved markdown (reports/exports) by hand.
+- **Finding verifier** — a two-phase gate every finding must pass: (1)
+  deterministic reference validation checks that the raw source actually
+  supports the claimed facts (free, re-run every iteration), and (2) an
+  LLM counterfactual check asks "if this reference didn't exist, would the
+  finding still make sense?" — run *once* per finding (the `llm_checked`
+  stamp prevents re-calling in later iterations), so verification cost
+  grows linearly with findings.  Flagged findings are shown on the review
+  screen.
 
 ## Knowledge base
 
@@ -332,15 +350,18 @@ research_agent/
 │   ├── arxiv_search.py        # arXiv engine leg
 │   ├── browser_search.py      # Optional Playwright enrichment
 │   ├── extraction.py          # Fact extraction + follow-up questions
+│   ├── verification.py        # Finding verifier (reference check + counterfactual alignment)
 │   ├── consolidation.py       # Progress assessment + DoD check + routing
 │   └── curation.py            # Review analysis + interrupt + curation commands
 ├── utils/
 │   ├── cost.py                # Per-model cost tracking
 │   ├── citations.py           # Citation validation + references-section rebuild
 │   ├── llm.py                 # Shared JSON extraction/parsing for LLM output
+│   ├── promptguard.py         # Prompt injection scanner (meta-llama/Prompt-Guard-86M)
 │   ├── quality.py             # Finding quality filter
 │   ├── scope.py               # Deterministic scope block (query → DISCARD-rule anchor)
 │   ├── search_routing.py      # Per-question engine routing (science/OSS vocabulary)
+│   ├── verifier.py            # Verifier logic (reference validation + counterfactual alignment)
 │   └── env_file.py            # .env upsert (used by the models browser)
 ├── ui/
 │   ├── theme.py               # ANSI colors/boxes/badges (auto-off when not a TTY)
