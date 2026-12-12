@@ -21,9 +21,7 @@ except ImportError:
 # ── Plan operations ──────────────────────────────────────────────────
 
 
-def create_plan(
-    query: str, questions: List[dict], thread_id: str = "", scope: str = ""
-) -> str:
+def create_plan(query: str, questions: List[dict], thread_id: str = "", scope: str = "") -> str:
     """Create a research plan and return its ID.
 
     IDs are uuid4-based (not hash-based) so they are stable across processes
@@ -49,6 +47,47 @@ def get_plan(plan_ref: str) -> Optional[Dict]:
     with get_db() as conn:
         row = conn.execute("SELECT * FROM plans WHERE id = ?", (plan_ref,)).fetchone()
     return _row_to_dict(row) if row else None
+
+
+def delete_plan(plan_ref: str) -> bool:
+    """Delete a plan and all its associated data.
+
+    Cascade deletes: questions, reports, raw_results (via plan_id),
+    and findings (via questions). Returns True if the plan existed
+    and was deleted, False otherwise.
+    """
+    with get_db() as conn:
+        # Check plan exists
+        plan = conn.execute("SELECT id FROM plans WHERE id = ?", (plan_ref,)).fetchone()
+        if not plan:
+            return False
+
+        # Get question IDs for this plan (needed to cascade to findings)
+        question_ids = [
+            q["id"]
+            for q in conn.execute(
+                "SELECT id FROM questions WHERE plan_id = ?", (plan_ref,)
+            ).fetchall()
+        ]
+
+        # Delete findings for these questions
+        if question_ids:
+            placeholders = ",".join("?" for _ in question_ids)
+            conn.execute(
+                f"DELETE FROM curated_findings WHERE question_id IN ({placeholders})",
+                question_ids,
+            )
+
+        # Delete raw results for this plan
+        conn.execute("DELETE FROM raw_results WHERE plan_id = ?", (plan_ref,))
+        # Delete questions
+        conn.execute("DELETE FROM questions WHERE plan_id = ?", (plan_ref,))
+        # Delete reports
+        conn.execute("DELETE FROM reports WHERE plan_id = ?", (plan_ref,))
+        # Delete the plan
+        conn.execute("DELETE FROM plans WHERE id = ?", (plan_ref,))
+
+    return True
 
 
 # ── Question bank operations ─────────────────────────────────────────
@@ -127,26 +166,20 @@ def get_in_progress_question(plan_id: str) -> Optional[Dict]:
 def get_question(question_id: str) -> Optional[Dict]:
     """Get a single question by ID (any status)."""
     with get_db() as conn:
-        row = conn.execute(
-            "SELECT * FROM questions WHERE id = ?", (question_id,)
-        ).fetchone()
+        row = conn.execute("SELECT * FROM questions WHERE id = ?", (question_id,)).fetchone()
     return _row_to_dict(row) if row else None
 
 
 def set_question_in_progress(question_id: str) -> None:
     """Mark a question as in_progress."""
     with get_db() as conn:
-        conn.execute(
-            "UPDATE questions SET status = 'in_progress' WHERE id = ?", (question_id,)
-        )
+        conn.execute("UPDATE questions SET status = 'in_progress' WHERE id = ?", (question_id,))
 
 
 def set_question_resolved(question_id: str) -> None:
     """Mark a question as resolved."""
     with get_db() as conn:
-        conn.execute(
-            "UPDATE questions SET status = 'resolved' WHERE id = ?", (question_id,)
-        )
+        conn.execute("UPDATE questions SET status = 'resolved' WHERE id = ?", (question_id,))
 
 
 def set_question_failed(question_id: str, error: str = "") -> None:
@@ -246,9 +279,7 @@ def _question_similarity(a: set, b: set) -> float:
 _AUTO_QUESTION_SOURCES = {"extraction", "dod_gaps", "contradiction_resolution"}
 
 
-def add_question(
-    plan_id: str, question: str, discovered_by: str = "extraction"
-) -> Optional[str]:
+def add_question(plan_id: str, question: str, discovered_by: str = "extraction") -> Optional[str]:
     """Add a new question to the bank.
 
     Uses a uuid4 suffix so dynamically added questions can never collide
@@ -269,8 +300,7 @@ def add_question(
         if new_kw:
             with get_db() as conn:
                 rows = conn.execute(
-                    "SELECT question FROM questions "
-                    "WHERE plan_id = ? AND status != 'discarded'",
+                    "SELECT question FROM questions WHERE plan_id = ? AND status != 'discarded'",
                     (plan_id,),
                 ).fetchall()
             if any(
@@ -348,9 +378,7 @@ def deduplicate_and_prioritize(plan_id: str) -> None:
 
             for q in group_qs[1:]:
                 # Update the keeper to inherit any higher priority
-                if priority_order.get(q["priority"], 1) < priority_order.get(
-                    keep["priority"], 1
-                ):
+                if priority_order.get(q["priority"], 1) < priority_order.get(keep["priority"], 1):
                     conn.execute(
                         "UPDATE questions SET priority = ? WHERE id = ?",
                         (q["priority"], keep["id"]),
@@ -540,9 +568,7 @@ def update_knowledge_status(entry_id: str, status: str) -> Dict:
             "UPDATE knowledge_entries SET status = ?, curated_at = ? WHERE id = ?",
             (status, now, entry_id),
         )
-        row = conn.execute(
-            "SELECT * FROM knowledge_entries WHERE id = ?", (entry_id,)
-        ).fetchone()
+        row = conn.execute("SELECT * FROM knowledge_entries WHERE id = ?", (entry_id,)).fetchone()
     return _row_to_dict(row)
 
 
@@ -558,9 +584,7 @@ def update_knowledge_tags(entry_id: str, tags: list) -> Dict:
             "UPDATE knowledge_entries SET topic_tags = ? WHERE id = ?",
             (_serialize(tags), entry_id),
         )
-        row = conn.execute(
-            "SELECT * FROM knowledge_entries WHERE id = ?", (entry_id,)
-        ).fetchone()
+        row = conn.execute("SELECT * FROM knowledge_entries WHERE id = ?", (entry_id,)).fetchone()
     return _row_to_dict(row)
 
 
@@ -742,11 +766,15 @@ def get_plan_findings(plan_id: str, status: Optional[str] = None) -> List[Dict]:
     other plans must never leak into a plan's report or readiness check.
     """
     with get_db() as conn:
-        sql = """SELECT cf.*, q.question as source_question, k.title as source_title
-                 FROM curated_findings cf
-                 JOIN questions q ON cf.question_id = q.id
-                 LEFT JOIN knowledge_entries k ON cf.knowledge_entry_id = k.id
-                 WHERE q.plan_id = ?"""
+        # cf.* already carries raw_result_id / knowledge_entry_id; the
+        # joins only add the human-readable source fields.
+        sql = """SELECT cf.*, q.question as source_question,
+                         k.title as source_title,
+                         k.source_url as source_url
+                  FROM curated_findings cf
+                  JOIN questions q ON cf.question_id = q.id
+                  LEFT JOIN knowledge_entries k ON cf.knowledge_entry_id = k.id
+                  WHERE q.plan_id = ?"""
         params: list = [plan_id]
         if status:
             sql += " AND cf.status = ?"
@@ -877,9 +905,7 @@ def find_similar_active_plans(
     matches: list[dict] = []
 
     with get_db() as conn:
-        plans = conn.execute(
-            """SELECT id, query FROM plans ORDER BY created_at"""
-        ).fetchall()
+        plans = conn.execute("""SELECT id, query FROM plans ORDER BY created_at""").fetchall()
 
     for row in plans:
         pid = row["id"]

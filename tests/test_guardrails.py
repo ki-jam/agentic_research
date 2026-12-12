@@ -127,8 +127,8 @@ class TestScanText:
         """_ensure_model translates a GatedRepoError into a clear OSError
         with setup instructions.  Forced by faking the tokenizer loader,
         so the test never touches the network or the model cache."""
-        import huggingface_hub
-        import transformers
+        transformers = pytest.importorskip("transformers")
+        huggingface_hub = pytest.importorskip("huggingface_hub")
 
         from utils import promptguard as pg
 

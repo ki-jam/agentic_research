@@ -20,6 +20,24 @@ def _input_fn(input_fn):
     return input_fn
 
 
+def _truncate(text: str, max_len: int = 78) -> str:
+    """Return *text* truncated to *max_len* chars with '…' appended."""
+    if len(text) <= max_len:
+        return text
+    return text[: max_len - 1] + "…"
+
+
+def _expand_question(input_fn, question: str) -> None:
+    """Print the full question text after the user presses Enter."""
+    print(f"\n{theme.dim('Full question:')}")
+    print(f"  {question}")
+    print(theme.dim("  (press Enter to continue)"))
+    try:
+        input_fn("")
+    except (EOFError, KeyboardInterrupt):
+        pass
+
+
 def _plan_progress(plan_id: str) -> tuple:
     """(total, open, pct_closed) for a plan's question bank."""
     from db.engine import get_db
@@ -43,8 +61,7 @@ def _list_plans() -> list:
 
     with get_db() as conn:
         rows = conn.execute(
-            "SELECT id, query, thread_id, created_at FROM plans "
-            "ORDER BY created_at DESC, id DESC"
+            "SELECT id, query, thread_id, created_at FROM plans ORDER BY created_at DESC, id DESC"
         ).fetchall()
     plans = []
     for r in rows:
@@ -69,20 +86,20 @@ def show_plans(input_fn=None) -> None:
         plans = _list_plans()
         print(theme.header("Plans", f"{len(plans)} plan(s)"))
         if not plans:
-            print(
-                "  No plans yet — start one with "
-                + theme.cyan('python run.py ask "your query"')
-            )
+            print("  No plans yet — start one with " + theme.cyan('python run.py ask "your query"'))
             return
         for i, p in enumerate(plans, 1):
             total, open_count, pct = p["progress"]
             badge = theme.green("done") if open_count == 0 else theme.cyan("active")
+            truncated_query = _truncate(p["query"], 78)
             print(f"  {i:>2}. {p['id']}  {badge}  {theme.dim(str(pct) + '% closed')}")
-            print(f"      {p['query'][:78]}")
+            print(f"      {truncated_query}")
             thread = (p["thread_id"] or "no thread")[:36]
             print(f"      {theme.dim(p['created_at'][:19] + '  ' + thread)}")
         print(
-            theme.dim("  Type a number or plan ID to inspect · r = refresh · q = quit")
+            theme.dim(
+                "  Type a number or plan ID to inspect · e <n> = expand query · r = refresh · q = quit"
+            )
         )
         print(
             theme.dim(
@@ -101,6 +118,14 @@ def show_plans(input_fn=None) -> None:
             continue
         if not low:
             continue
+        # Expand a plan's query (e <n>)
+        if low.startswith("e ") and low[2:].isdigit():
+            idx = int(low[2:])
+            if 1 <= idx <= len(plans):
+                _expand_question(input_fn, plans[idx - 1]["query"])
+            else:
+                print(theme.yellow(f"  No plan #{idx}."))
+            continue
         target = None
         if low.isdigit() and 1 <= int(low) <= len(plans):
             target = plans[int(low) - 1]["id"]
@@ -112,8 +137,9 @@ def show_plans(input_fn=None) -> None:
         show_plan_detail(target)
 
 
-def show_plan_detail(plan_id: str) -> None:
+def show_plan_detail(plan_id: str, input_fn=None) -> None:
     """Print one plan's query, thread, question list, and reports."""
+    input_fn = _input_fn(input_fn)
     from db.engine import get_db
     from db.knowledge import get_plan
 
@@ -121,78 +147,157 @@ def show_plan_detail(plan_id: str) -> None:
     if not plan:
         print(theme.yellow(f"  Plan {plan_id!r} not found."))
         return
-    total, open_count, pct = _plan_progress(plan_id)
-    print(theme.header("Plan", plan_id))
-    print(f"  Query:    {plan.get('query', '')}")
-    print(f"  Thread:   {plan.get('thread_id') or '(none)'}")
-    print(f"  Created:  {plan.get('created_at', '')}")
-    print(f"  Progress: {theme.progress_bar(total - open_count, total)}")
 
-    with get_db() as conn:
-        rows = conn.execute(
-            "SELECT id, question, status, priority, last_error "
-            "FROM questions WHERE plan_id = ? ORDER BY created_at, id",
-            (plan_id,),
-        ).fetchall()
-    if rows:
-        print(theme.section("Questions"))
-        for r in rows:
-            err = (
-                f"  {theme.dim('(' + (r['last_error'] or '')[:50] + ')')}"
-                if r["status"] == "failed"
-                else ""
+    while True:
+        total, open_count, pct = _plan_progress(plan_id)
+        print(theme.header("Plan", plan_id))
+        query = plan.get("query", "")
+        if len(query) > 78:
+            print(f"  Query:    {_truncate(query, 78)} (type 'e 0' to expand)")
+        else:
+            print(f"  Query:    {query}")
+        print(f"  Thread:   {plan.get('thread_id') or '(none)'}")
+        print(f"  Created:  {plan.get('created_at', '')}")
+        print(f"  Progress: {theme.progress_bar(total - open_count, total)}")
+
+        with get_db() as conn:
+            rows = conn.execute(
+                "SELECT id, question, status, priority, last_error "
+                "FROM questions WHERE plan_id = ? ORDER BY created_at, id",
+                (plan_id,),
+            ).fetchall()
+        if rows:
+            print(theme.section("Questions"))
+            for i, r in enumerate(rows, 1):
+                truncated = _truncate(r["question"], 90)
+                err = (
+                    theme.dim(f"({(r['last_error'] or '')[:50]})")
+                    if r["status"] == "failed"
+                    else ""
+                )
+                print(
+                    f"  {i:>2}. {theme.status_badge(r['status'])} "
+                    f"{theme.priority_badge(r['priority'])} {r['id']}"
+                )
+                print(f"      {truncated}{err}")
+            print(theme.dim("  e <n> = expand question text"))
+        print(theme.dim("  e 0 = expand query · r = refresh · q = quit"))
+
+        with get_db() as conn:
+            reps = conn.execute(
+                "SELECT id, created_at FROM reports WHERE plan_id = ? ORDER BY created_at",
+                (plan_id,),
+            ).fetchall()
+        if reps:
+            print(theme.section("Reports"))
+            for r in reps:
+                print(
+                    f"  {r['id']}  {theme.dim(r['created_at'][:19])}  "
+                    f"{theme.dim('— read with: python run.py report ' + plan_id)}"
+                )
+
+        # Show findings grouped by question
+        findings_by_q = _findings_by_question(plan_id)
+        if findings_by_q:
+            # Same quality split as the results browser: 'valid' vs
+            # 'discarded' comes from utils.quality, not the DB status.
+            from utils.quality import filter_quality
+
+            valid_ids = {
+                f["id"] for f in filter_quality([f for fs in findings_by_q.values() for f in fs])[0]
+            }
+            print(theme.section("Findings"))
+            for i, q in enumerate(rows, 1):
+                qid = q["id"]
+                qs = findings_by_q.get(qid, [])
+                if qs:
+                    n_valid = sum(1 for f in qs if f["id"] in valid_ids)
+                    n_discarded = len(qs) - n_valid
+                    parts = [f"{n_valid} valid"]
+                    if n_discarded:
+                        parts.append(f"{n_discarded} discarded")
+                    label = theme.dim(f"({', '.join(parts)})")
+                    print(
+                        f"  {i:>2}. {theme.status_badge(q['status'])} "
+                        f"{theme.priority_badge(q['priority'])} {qid}"
+                    )
+                    print(f"      {_truncate(q['question'], 90)} {label}")
+            print(theme.dim("  f <n> = show findings for question #n · r = refresh · q = quit"))
+        else:
+            print(theme.dim("  e 0 = expand query · r = refresh · q = quit"))
+
+        # How to get this plan moving again — the exact commands.
+        print(theme.section("How to resume"))
+        failed_n = sum(1 for r in rows if r["status"] == "failed")
+        if open_count > 0:
+            print(
+                "  Continue where it stopped:    "
+                + theme.cyan(f"python run.py resume {plan_id}")
+                + theme.dim("  (same session, from the last checkpoint)")
             )
             print(
-                f"  {theme.status_badge(r['status'])} "
-                f"{theme.priority_badge(r['priority'])} {r['id']}"
+                "  Restart the research loop:    "
+                + theme.cyan(f"python run.py ask --plan-id {plan_id}")
+                + theme.dim("  (fresh session, same question bank)")
             )
-            print(f"      {r['question'][:90]}{err}")
-
-    with get_db() as conn:
-        reps = conn.execute(
-            "SELECT id, created_at FROM reports WHERE plan_id = ? ORDER BY created_at",
-            (plan_id,),
-        ).fetchall()
-    if reps:
-        print(theme.section("Reports"))
-        for r in reps:
+            if failed_n:
+                print(
+                    "  Retry a failed question:      "
+                    + theme.cyan(f"python run.py backlog {plan_id}")
+                    + theme.dim(f"  (then: retry <n> — {failed_n} failed)")
+                )
+        elif total == 0:
+            print(theme.dim("  No questions in the bank yet — nothing to resume."))
+        else:
+            print("  All questions are closed — the plan is done.")
             print(
-                f"  {r['id']}  {theme.dim(r['created_at'][:19])}  "
-                f"{theme.dim('— read with: python run.py report ' + plan_id)}"
+                "  Read the report:              " + theme.cyan(f"python run.py report {plan_id}")
+            )
+            print(
+                "  Restart the research loop:    "
+                + theme.cyan(f"python run.py ask --plan-id {plan_id}")
+                + theme.dim("  (fresh session, same question bank)")
             )
 
-    # How to get this plan moving again — the exact commands.
-    print(theme.section("How to resume"))
-    failed_n = sum(1 for r in rows if r["status"] == "failed")
-    if open_count > 0:
+        try:
+            line = input_fn(theme.prompt("plan> ")).strip()
+        except (EOFError, KeyboardInterrupt):
+            return
+        low = line.lower()
+        if low in ("q", "quit"):
+            return
+        if low == "r":
+            continue
+        if not low:
+            continue
+        # Expand query (e 0) or question (e <n>)
+        if low.startswith("e "):
+            parts = low[2:].strip()
+            if parts.isdigit():
+                idx = int(parts)
+                if idx == 0:
+                    _expand_question(input_fn, query)
+                elif 1 <= idx <= len(rows):
+                    _expand_question(input_fn, rows[idx - 1]["question"])
+                else:
+                    print(theme.yellow(f"  No question #{idx}."))
+            else:
+                print(theme.yellow("  Usage: e <n>  (n = question number, 0 = query)"))
+            continue
+        # Show findings for a question (f <n>)
+        if low.startswith("f "):
+            parts = low[2:].strip()
+            if parts.isdigit():
+                idx = int(parts)
+                if 1 <= idx <= len(rows):
+                    _show_question_findings(plan_id, rows[idx - 1])
+                else:
+                    print(theme.yellow(f"  No question #{idx}."))
+            else:
+                print(theme.yellow("  Usage: f <n>  (n = question number)"))
+            continue
         print(
-            "  Continue where it stopped:    "
-            + theme.cyan(f"python run.py resume {plan_id}")
-            + theme.dim("  (same session, from the last checkpoint)")
-        )
-        print(
-            "  Restart the research loop:    "
-            + theme.cyan(f"python run.py ask --plan-id {plan_id}")
-            + theme.dim("  (fresh session, same question bank)")
-        )
-        if failed_n:
-            print(
-                "  Retry a failed question:      "
-                + theme.cyan(f"python run.py backlog {plan_id}")
-                + theme.dim(f"  (then: retry <n> — {failed_n} failed)")
-            )
-    elif total == 0:
-        print(theme.dim("  No questions in the bank yet — nothing to resume."))
-    else:
-        print("  All questions are closed — the plan is done.")
-        print(
-            "  Read the report:              "
-            + theme.cyan(f"python run.py report {plan_id}")
-        )
-        print(
-            "  Restart the research loop:    "
-            + theme.cyan(f"python run.py ask --plan-id {plan_id}")
-            + theme.dim("  (fresh session, same question bank)")
+            theme.yellow("  Unknown — e <n> = expand · f <n> = findings · r = refresh · q = quit")
         )
 
 
@@ -208,7 +313,7 @@ def _pick_plan(input_fn) -> str | None:
         return None
     for i, p in enumerate(ordered, 1):
         badge = theme.cyan("active") if p["progress"][1] > 0 else theme.green("done")
-        print(f"  {i:>2}. {p['id']}  {badge}  {p['query'][:60]}")
+        print(f"  {i:>2}. {p['id']}  {badge}  {_truncate(p['query'], 60)}")
     while True:
         try:
             line = input_fn(theme.prompt("plan> ")).strip()
@@ -259,7 +364,7 @@ def _backlist_by_number(plan_id: str, idx: int) -> dict | None:
     return None
 
 
-def _backlog_command(plan_id: str, line: str) -> str:
+def _backlog_command(plan_id: str, line: str, input_fn) -> str:
     """Apply one backlog command. Returns 'quit', 'ok', or 'unknown'."""
     from db.knowledge import (
         add_question,
@@ -348,6 +453,17 @@ def _backlog_command(plan_id: str, line: str) -> str:
         print(theme.green(f"  Retried {q['id']} (failed → pending){extra}"))
         return "ok"
 
+    if cmd == "e":
+        if len(parts) < 2 or not parts[1].isdigit():
+            print(theme.yellow("  Usage: e <n>"))
+            return "unknown"
+        q = _backlist_by_number(plan_id, int(parts[1]))
+        if q is None:
+            print(theme.yellow(f"  No question #{parts[1]} in the backlog."))
+            return "unknown"
+        _expand_question(input_fn, q["question"])
+        return "ok"
+
     return "unknown"
 
 
@@ -371,25 +487,25 @@ def show_backlog(plan_id: str = "", input_fn=None) -> None:
         for i, q in enumerate(pending, 1):
             print(
                 f"  {i:>2}. {theme.priority_badge(q['priority'])} "
-                f"{q['question'][:68]} {theme.dim(q['id'])}"
+                f"{_truncate(q['question'], 68)} {theme.dim(q['id'])}"
             )
         if failed:
             print(theme.section("Failed (retry <n> to re-process)"))
             for q in failed:
                 n = len(pending) + failed.index(q) + 1
                 err = theme.dim(f"({(q.get('last_error') or '')[:50]})")
-                print(f"  {n:>2}. {theme.red('[FAILED]')} {q['question'][:58]} {err}")
+                print(f"  {n:>2}. {theme.red('[FAILED]')} {_truncate(q['question'], 58)} {err}")
         print(
             theme.dim(
                 "  up <n> · down <n> · set <n> <high|medium|low> · add <text> · "
-                "drop <n> · retry <n> · r = refresh · q = quit"
+                "drop <n> · retry <n> · e <n> = expand · r = refresh · q = quit"
             )
         )
         try:
             line = input_fn(theme.prompt("backlog> ")).strip()
         except (EOFError, KeyboardInterrupt):
             return
-        result = _backlog_command(plan_id, line)
+        result = _backlog_command(plan_id, line, input_fn)
         if result == "quit":
             return
         if result == "unknown":
@@ -430,13 +546,11 @@ def show_topics(plan_id: str = "", input_fn=None) -> None:
         counts = ", ".join(f"{v} {k}" for k, v in sorted(c["counts"].items()))
         n_findings = sum(findings_by_q.get(m["id"], 0) for m in c["members"])
         print()
-        print(theme.section(f"Topic {i}: {c['label'][:80]}"))
+        print(theme.section(f"Topic {i}: {_truncate(c['label'], 80)}"))
         print(theme.dim(f"  {counts} · {n_findings} finding(s)"))
         for m in c["members"]:
             mark = theme.green("[x]") if m["status"] == "resolved" else theme.dim("[ ]")
-            print(
-                f"  {mark} {theme.priority_badge(m['priority'])} {m['question'][:76]}"
-            )
+            print(f"  {mark} {theme.priority_badge(m['priority'])} {_truncate(m['question'], 76)}")
 
 
 # ── Results ────────────────────────────────────────────────────────
@@ -452,6 +566,62 @@ def _plan_results(plan_id: str) -> tuple:
     valid_ids = {f["id"] for f in valid}
     entries = get_plan_entries(plan_id)
     return findings, valid_ids, entries
+
+
+def _findings_by_question(plan_id: str) -> dict:
+    """Return {question_id: [findings]} for a plan."""
+    from db.knowledge import get_plan_findings
+
+    findings = get_plan_findings(plan_id)
+    groups: dict = {}
+    for f in findings:
+        qid = f.get("question_id", "")
+        groups.setdefault(qid, []).append(f)
+    return groups
+
+
+def _show_question_findings(plan_id: str, question_row: dict, input_fn=None) -> None:
+    """Show all findings for a specific question, with option to see full detail."""
+    input_fn = _input_fn(input_fn)
+    from db.knowledge import get_plan_findings
+    from utils.quality import filter_quality
+
+    qid = question_row["id"]
+    qtext = question_row["question"]
+    print(f"\n{theme.section('Findings for: ' + qtext[:70])}")
+
+    findings = get_plan_findings(plan_id)
+    q_findings = [f for f in findings if f.get("question_id") == qid]
+    if not q_findings:
+        print(theme.dim("  No findings yet for this question."))
+        return
+
+    valid, _discarded = filter_quality(q_findings)
+    valid_ids = {f["id"] for f in valid}
+
+    for i, f in enumerate(q_findings, 1):
+        mark = theme.green("[OK]") if f["id"] in valid_ids else theme.dim("[skip]")
+        print(f"\n  {mark} {f['id']}")
+        print(f"      {_truncate(f.get('summary', ''), 90)}")
+        if f.get("source_title"):
+            print(f"      Source: {f['source_title']}")
+        if f.get("source_url"):
+            url = f["source_url"]
+            display_url = _truncate(url, 80) if len(url) > 80 else url
+            print(f"      URL:    {theme.cyan(display_url)}")
+
+    print(f"\n{theme.dim('  Type a finding number for full details · q = quit')}")
+    try:
+        line = input_fn("").strip()
+    except (EOFError, KeyboardInterrupt):
+        return
+    if line.isdigit() and 1 <= int(line) <= len(q_findings):
+        _print_finding_detail(q_findings[int(line) - 1], valid_ids)
+        print(theme.dim("  (press Enter to return to plan view)"))
+        try:
+            input_fn("")
+        except (EOFError, KeyboardInterrupt):
+            pass
 
 
 def _print_finding_detail(f: dict, valid_ids: set) -> None:
@@ -478,6 +648,13 @@ def _print_finding_detail(f: dict, valid_ids: set) -> None:
         print(f"  Tags:     {', '.join(tags)}")
     if f.get("source_title"):
         print(f"  Source:   {f['source_title']}")
+    if f.get("source_url"):
+        url = f["source_url"]
+        # Show the full URL, but truncate in the display if very long
+        display_url = _truncate(url, 80) if len(url) > 80 else url
+        print(f"  URL:      {theme.cyan(display_url)}")
+    if not f.get("source_title") and not f.get("source_url"):
+        print(f"  Source:   {theme.dim('(no source link stored)')}")
     print()
 
 
@@ -501,11 +678,7 @@ def show_results(plan_id: str = "", input_fn=None) -> None:
                 f"{len(entries)} knowledge entr{'y' if len(entries) == 1 else 'ies'}"
             )
             for i, f in enumerate(findings, 1):
-                mark = (
-                    theme.green("OK")
-                    if f["id"] in valid_ids
-                    else theme.dim("discarded")
-                )
+                mark = theme.green("OK") if f["id"] in valid_ids else theme.dim("discarded")
                 print(f"  {i:>2}. {mark:<12} {theme.dim(f['id'])}")
                 print(f"      {f.get('summary', '')[:72]}")
         print(theme.dim("  Type a finding number for details · r = refresh · q = quit"))
@@ -559,10 +732,7 @@ def show_reports(plan_id: str = "", input_fn=None) -> None:
         if not reports:
             print(theme.dim("  No reports saved for this plan yet."))
         for i, r in enumerate(reports, 1):
-            print(
-                f"  {i:>2}. {r['id']}  {theme.dim(r['created_at'][:19])}  "
-                f"{r['query'][:50]}"
-            )
+            print(f"  {i:>2}. {r['id']}  {theme.dim(r['created_at'][:19])}  {r['query'][:50]}")
         print(theme.dim("  Type a report number to read it · r = refresh · q = quit"))
         try:
             line = input_fn(theme.prompt("report> ")).strip()
@@ -611,10 +781,7 @@ def show_stats() -> None:
     for p in plans:
         total, open_count, pct = p["progress"]
         state = "done" if open_count == 0 else f"{open_count} open"
-        print(
-            f"  {p['id']}  {theme.dim(state + ' · ' + str(pct) + '% closed')}  "
-            f"{p['query'][:50]}"
-        )
+        print(f"  {p['id']}  {theme.dim(state + ' · ' + str(pct) + '% closed')}  {p['query'][:50]}")
 
 
 # ── Models ─────────────────────────────────────────────────────────
@@ -675,11 +842,7 @@ def _models_help() -> None:
         + "  change a step, e.g. "
         + theme.dim("set report anthropic/claude-sonnet-5-5")
     )
-    print(
-        "  "
-        + theme.cyan("unset <step>")
-        + "  remove a step's overrides (back to the default)"
-    )
+    print("  " + theme.cyan("unset <step>") + "  remove a step's overrides (back to the default)")
     print("  " + theme.cyan("env") + "  show the .env lines for the current setup")
     print("  " + theme.cyan("q") + "  quit")
 
@@ -722,15 +885,10 @@ def _models_set(input_fn, line: str, env_path: str) -> bool:
         if "/" in arg:
             provider, model = arg.split("/", 1)
         else:  # bare name = model only, provider override untouched
-            provider = (
-                getattr(workflow_config, f"{step}_provider", "") or config.provider
-            )
+            provider = getattr(workflow_config, f"{step}_provider", "") or config.provider
             model = arg
     else:
-        provider = (
-            input_fn(theme.prompt(f"  Provider [{cur_provider}]: ")).strip()
-            or cur_provider
-        )
+        provider = input_fn(theme.prompt(f"  Provider [{cur_provider}]: ")).strip() or cur_provider
         model = input_fn(theme.prompt(f"  Model [{cur_model}]: ")).strip() or cur_model
 
     provider = provider.strip()
@@ -738,8 +896,7 @@ def _models_set(input_fn, line: str, env_path: str) -> bool:
     if provider not in _VALID_PROVIDERS:
         print(
             theme.yellow(
-                f"  Unknown provider {provider!r} — one of: "
-                + ", ".join(_VALID_PROVIDERS)
+                f"  Unknown provider {provider!r} — one of: " + ", ".join(_VALID_PROVIDERS)
             )
         )
         return False
@@ -769,8 +926,7 @@ def _models_unset(line: str, env_path: str) -> bool:
     if len(parts) < 2 or parts[1] not in _STEP_NAMES:
         print(
             theme.yellow(
-                "  Usage: unset <step> — one of: "
-                + ", ".join(s for s, _, _ in _MODEL_STEPS)
+                "  Usage: unset <step> — one of: " + ", ".join(s for s, _, _ in _MODEL_STEPS)
             )
         )
         return False

@@ -125,11 +125,12 @@ All browsers exit on `q` (Ctrl-C works too); `r` refreshes.
 
 | Command | What you get |
 |---|---|
-| `python run.py plans` | All plans with progress; pick one to see its questions and saved reports |
-| `python run.py plan <id>` | One plan's questions and reports |
+| `python run.py plans` | All plans with progress; pick one to see its questions, reports, and findings |
+| `python run.py plan <id>` | One plan's questions and reports — `e 0` expands the query, `e <n>` expands a question, `f <n>` shows that question's findings with source URLs |
+| `python run.py delete <id>` | Permanently remove a plan and all its data (questions, findings, reports) |
 | `python run.py guard [dir]` | Manually scan saved markdown (data/ by default) for prompt injection with `meta-llama/Prompt-Guard-86M` — web results are already scanned automatically at ingestion |
-| `python run.py backlog [plan_id]` | Shape the open-question queue without running the graph: `up 3`, `down 2`, `set 2 high`, `add <text>`, `drop 1`, `retry 4` |
-| `python run.py results [plan_id]` | Findings (marked valid or discarded) plus knowledge entries; pick one for full detail |
+| `python run.py backlog [plan_id]` | Shape the open-question queue without running the graph: `up 3`, `down 2`, `set 2 high`, `add <text>`, `drop 1`, `retry 4`, `e <n>` expands a question |
+| `python run.py results [plan_id]` | Findings (marked valid or discarded) plus knowledge entries; pick one for full detail (now shows source URLs) |
 | `python run.py report [plan_id]` | Saved reports, newest first |
 | `python run.py stats` | Knowledge-base stats (entries by status, top tags) plus a per-plan summary |
 | `python run.py models` | Which model (and provider) runs each step — and change it in place |
@@ -290,7 +291,7 @@ jq -c 'select(.event=="guard_evaluated" and .blocked>0)' data/audit.jsonl
 flowchart TD
     start([START]) --> make_plan["make_plan<br/>refine the query, build the question bank"]
     make_plan --> backlog["manage_backlog<br/>pick the next open question"]
-    backlog --> search["search_execution<br/>web + arXiv + GitHub (cache-aware)"]
+    backlog --> search["search_execution<br/>web + arXiv + GitHub (cache-aware)<br/>PromptGuard gate inside: blocked results are dropped before cache/storage/LLM"]
     search --> extract["extract_and_verify<br/>structured findings"]
     extract --> verify_find["verify_findings<br/>deterministic fact-support check"]
     verify_find --> verify_align["verify_alignment<br/>LLM counterfactual (verify-once)"]

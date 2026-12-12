@@ -9,7 +9,8 @@ Usage:
                                            # --max-iterations, --plan-id supported)
     python run.py resume <plan_id|thread>  # resume a saved session
     python run.py plans                    # browse plans (pick one to inspect)
-    python run.py plan <plan_id>           # show one plan's questions & reports
+    python run.py plan <plan_id>           # show one plan's questions, findings & reports
+    python run.py delete <plan_id>         # permanently remove a plan and all its data
     python run.py guard [dir]              # scan saved .md files for prompt injection
                                            # (data/ by default; ingestion-time scanning
                                            # of web results happens automatically)
@@ -64,6 +65,7 @@ _SUBCOMMANDS = frozenset(
         "stats",
         "models",
         "guard",
+        "delete",
     }
 )
 
@@ -451,6 +453,51 @@ def _run_resume(ref: str) -> None:
 # ── Interactive menu ───────────────────────────────────────────────
 
 
+def _delete_plan(plan_id: str | None) -> None:
+    """Delete a plan and all its associated data (questions, findings, reports)."""
+    from ui.views import _plan_progress
+
+    init_db()
+    if not plan_id:
+        print(theme.yellow("Usage: python run.py delete <plan_id>"))
+        return
+
+    from db.knowledge import delete_plan, get_plan
+
+    plan = get_plan(plan_id)
+    if not plan:
+        print(theme.yellow(f"Plan {plan_id!r} not found."))
+        return
+
+    total, open_count, pct = _plan_progress(plan_id)
+    print(theme.yellow(f"  Deleting plan {plan_id}"))
+    print(f"  Query: {plan['query'][:100]}")
+    print(f"  Progress: {total} questions, {open_count} open, {pct}% closed")
+    print(
+        theme.yellow(
+            "  This will permanently delete the plan and all its questions, findings, and reports."
+        )
+    )
+    print(theme.dim("  Type 'yes' to confirm, anything else to cancel."))
+
+    try:
+        confirm = _read("  Confirm (yes)> ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        print("\n  Cancelled.")
+        return
+
+    if confirm == "yes":
+        if delete_plan(plan_id):
+            print(theme.green(f"  Plan {plan_id} deleted."))
+        else:
+            print(theme.yellow(f"  Plan {plan_id} was already gone."))
+    else:
+        print(theme.dim("  Cancelled."))
+
+
+# ── Guard ──────────────────────────────────────────────────────────
+
+
 def _run_guard(dir_override: str | None) -> None:
     """Scan downloaded documents for prompt injection.
 
@@ -487,6 +534,7 @@ _MENU = """
   5) Reports        — read saved reports
   6) Stats          — knowledge-base stats
   7) Models         — view/change the model (and provider) per step
+  8) Delete plan    — permanently remove a plan and all its data
   0) Quit
 """
 
@@ -520,8 +568,42 @@ def _interactive_menu() -> None:
             ui_views.show_stats()
         elif line == "7":
             ui_views.show_models()
+        elif line == "8":
+            _read_plan_id_and_delete()
         else:
-            print(theme.yellow("  Type 1–7 or 0 to quit."))
+            print(theme.yellow("  Type 1–8 or 0 to quit."))
+
+
+def _read_plan_id_and_delete() -> None:
+    """List plans and delete the one the user picks (number or plan ID)."""
+    from ui.views import _list_plans
+
+    plans = _list_plans()
+    if not plans:
+        print(theme.yellow("  No plans to delete."))
+        return
+    print(theme.header("Select a plan to delete", f"{len(plans)} plan(s)"))
+    for i, p in enumerate(plans, 1):
+        print(f"  {i:>2}. {p['id']}  {p['query'][:60]}")
+    while True:
+        try:
+            line = _read(theme.prompt("  plan> ")).strip()
+        except (EOFError, KeyboardInterrupt):
+            print("\n  Cancelled.")
+            return
+        low = line.lower()
+        if low in ("q", "quit"):
+            print("\n  Cancelled.")
+            return
+        if not low:
+            continue
+        if low.isdigit() and 1 <= int(low) <= len(plans):
+            _delete_plan(plans[int(low) - 1]["id"])
+            return
+        if any(p["id"] == low for p in plans):
+            _delete_plan(low)
+            return
+        print(theme.yellow("  Type a number or plan ID (q to cancel)."))
 
 
 # ── CLI dispatch ───────────────────────────────────────────────────
@@ -626,6 +708,9 @@ def main(argv=None):
             return
         if sub == "guard":
             _run_guard(rest[0] if rest else None)
+            return
+        if sub == "delete":
+            _delete_plan(rest[0] if rest else None)
             return
 
     if not argv:

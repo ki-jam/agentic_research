@@ -366,15 +366,9 @@ class TestRenderReview:
                     "last_error": "boom",
                 },
             ],
-            "contradictions": [
-                {"finding_a": "f1", "finding_b": "f2", "explanation": "x"}
-            ],
-            "recommendations": [
-                {"id": "entry_abc", "action": "curate", "reason": "rich"}
-            ],
-            "raw_entries": [
-                {"id": "entry_abc", "title": "Some source", "tags": ["a", "b"]}
-            ],
+            "contradictions": [{"finding_a": "f1", "finding_b": "f2", "explanation": "x"}],
+            "recommendations": [{"id": "entry_abc", "action": "curate", "reason": "rich"}],
+            "raw_entries": [{"id": "entry_abc", "title": "Some source", "tags": ["a", "b"]}],
             "prompt": "How would you like to proceed?",
         }
         ui_review.render_review(payload)
@@ -416,7 +410,7 @@ class TestMainDispatch:
         out = capsys.readouterr().out
         assert "New research" in out
         assert "Models" in out
-        assert "Type 1–7 or 0 to quit." in out
+        assert "Type 1–8 or 0 to quit." in out
 
     def test_menu_routes_to_plans_browser(self, monkeypatch, capsys):
         # "2" → plans (empty DB returns immediately, reading no input),
@@ -476,9 +470,7 @@ class TestMainDispatch:
             run_mod.main(["--resume", "plan_nope"])
         assert exc.value.code == 1
 
-    def test_resume_mid_node_crash_does_not_show_review_screen(
-        self, tmp_path, monkeypatch, capsys
-    ):
+    def test_resume_mid_node_crash_does_not_show_review_screen(self, tmp_path, monkeypatch, capsys):
         """Crashed mid-node (state.next set, no interrupt payload): continue
         from the checkpoint. The old code showed a fake "Session is
         suspended" review screen and consumed the user's reply as a resume
@@ -543,9 +535,7 @@ class TestMainDispatch:
         assert len(consumed) == 1 and "Your command" in consumed[0]
         assert fake.stream_calls == [Command(resume="continue")]
 
-    def test_resume_completed_plan_shows_restart_guidance(
-        self, tmp_path, monkeypatch, capsys
-    ):
+    def test_resume_completed_plan_shows_restart_guidance(self, tmp_path, monkeypatch, capsys):
         """A plan that already reached END (state.values set, no pending
         node, no interrupt): resuming would stream nothing into a
         finished graph and end in a bare "Research complete." — no idea
@@ -615,8 +605,9 @@ class TestPlans:
         assert "Plans browser seed" in out
         assert "Query:" in out  # detail view was shown
 
-    def test_show_plan_detail_subcommand(self, capsys):
+    def test_show_plan_detail_subcommand(self, monkeypatch, capsys):
         plan_id = create_plan("Plans by id seed", [])
+        _script_input(monkeypatch, ["q"])
         run_mod.main(["plan", plan_id])
         out = capsys.readouterr().out
         assert "Query:" in out
@@ -630,7 +621,7 @@ class TestPlans:
         assert "python run.py resume <plan_id>" in out
         assert "python run.py ask --plan-id <plan_id>" in out
 
-    def test_show_plan_detail_shows_resume_commands(self, capsys):
+    def test_show_plan_detail_shows_resume_commands(self, monkeypatch, capsys):
         plan_id = create_plan("Resume hint seed", [])
         qids = create_questions(
             plan_id,
@@ -640,6 +631,7 @@ class TestPlans:
             ],
         )
         set_question_failed(qids[1], "boom")
+        _script_input(monkeypatch, ["q"])
         run_mod.main(["plan", plan_id])
         out = capsys.readouterr().out
         assert "How to resume" in out
@@ -648,12 +640,11 @@ class TestPlans:
         assert f"python run.py backlog {plan_id}" in out
         assert "retry <n>" in out
 
-    def test_show_plan_detail_done_shows_report_and_restart(self, capsys):
+    def test_show_plan_detail_done_shows_report_and_restart(self, monkeypatch, capsys):
         plan_id = create_plan("Done hint seed", [])
-        qids = create_questions(
-            plan_id, [{"question": "Closed question?", "priority": "high"}]
-        )
+        qids = create_questions(plan_id, [{"question": "Closed question?", "priority": "high"}])
         set_question_resolved(qids[0])
+        _script_input(monkeypatch, ["q"])
         run_mod.main(["plan", plan_id])
         out = capsys.readouterr().out
         assert "How to resume" in out
@@ -661,6 +652,178 @@ class TestPlans:
         assert f"python run.py report {plan_id}" in out
         assert f"python run.py ask --plan-id {plan_id}" in out
         assert f"python run.py resume {plan_id}" not in out
+
+    def test_show_plan_detail_expand_keys(self, monkeypatch, capsys):
+        """e 0 expands the query, e <n> expands a question, each waits
+        for Enter before returning to the plan view."""
+        plan_id = create_plan("Expand key seed " * 10, [])
+        create_questions(plan_id, [{"question": "A long question " * 10, "priority": "high"}])
+        _script_input(monkeypatch, ["e 0", "", "e 1", "", "q"])
+        run_mod.main(["plan", plan_id])
+        out = capsys.readouterr().out
+        assert "(type 'e 0' to expand)" in out
+        assert out.count("Full question:") == 2
+
+    def test_show_plan_detail_findings_via_f(self, monkeypatch, capsys):
+        """f <n> lists a question's findings with source URLs; a finding
+        number opens the full detail."""
+        plan_id = create_plan("Findings f key seed", [])
+        qids = create_questions(plan_id, [{"question": "Seed question?", "priority": "high"}])
+        entry = create_knowledge_entry(
+            "Seed entry",
+            "Entry summary",
+            ["tag-a"],
+            "",
+            "https://example.com/seed",
+            "user",
+        )
+        create_finding(
+            qids[0],
+            None,
+            entry,
+            [{"claim": "Seed fact", "confidence": "high"}],
+            "A good finding summary.",
+            ["tag-a"],
+        )
+        # f 1 → findings list, 1 → full detail, "" → back, q → quit
+        _script_input(monkeypatch, ["f 1", "1", "", "q"])
+        run_mod.main(["plan", plan_id])
+        out = capsys.readouterr().out
+        assert "Findings for: Seed question?" in out
+        assert "https://example.com/seed" in out
+        assert "(1 valid)" in out  # quality split, like the results browser
+        assert "ID:" in out  # full detail was shown
+
+
+# ── run.py — delete subcommand ──────────────────────────────────────
+
+
+class TestDelete:
+    @pytest.fixture
+    def seeded(self, tmp_path, monkeypatch):
+        """Plan with a question, raw result, finding, and report —
+        everything delete_plan is supposed to cascade away."""
+        from config.settings import paths_config
+
+        # save_report writes the .md file into base_dir — keep it in tmp.
+        monkeypatch.setattr(paths_config, "base_dir", str(tmp_path))
+        plan_id = create_plan("Delete seed", [])
+        qids = create_questions(plan_id, [{"question": "Seed question?", "priority": "high"}])
+        with get_db() as conn:
+            conn.execute(
+                "INSERT INTO raw_results (question_id, plan_id, query, engine, "
+                "content, title, source_url, retrieved_at) "
+                "VALUES (?, ?, ?, 'exa', 'content', 'Title', "
+                "'https://example.com/raw', '2026-01-01T00:00:00+00:00')",
+                (qids[0], plan_id, "seed query"),
+            )
+        entry = create_knowledge_entry(
+            "Delete seed entry",
+            "Summary",
+            ["tag-a"],
+            "",
+            "https://example.com/entry",
+            "user",
+        )
+        create_finding(
+            qids[0],
+            None,
+            entry,
+            [{"claim": "Seed fact", "confidence": "high"}],
+            "A finding summary.",
+            ["tag-a"],
+        )
+        save_report(plan_id, "Delete seed", "# report body")
+        return plan_id, qids[0], entry
+
+    @staticmethod
+    def _counts(conn, plan_id, qid):
+        """Row counts in every table delete_plan must cascade through."""
+        return {
+            "plans": conn.execute("SELECT COUNT(*) FROM plans WHERE id = ?", (plan_id,)).fetchone()[
+                0
+            ],
+            "questions": conn.execute(
+                "SELECT COUNT(*) FROM questions WHERE plan_id = ?", (plan_id,)
+            ).fetchone()[0],
+            "raw_results": conn.execute(
+                "SELECT COUNT(*) FROM raw_results WHERE plan_id = ?", (plan_id,)
+            ).fetchone()[0],
+            "reports": conn.execute(
+                "SELECT COUNT(*) FROM reports WHERE plan_id = ?", (plan_id,)
+            ).fetchone()[0],
+            "findings": conn.execute(
+                "SELECT COUNT(*) FROM curated_findings WHERE question_id = ?",
+                (qid,),
+            ).fetchone()[0],
+        }
+
+    def test_delete_confirmed_cascades(self, seeded, monkeypatch, capsys):
+        plan_id, qid, entry = seeded
+        _script_input(monkeypatch, ["yes"])
+        run_mod.main(["delete", plan_id])
+        out = capsys.readouterr().out
+        assert "deleted" in out
+        with get_db() as conn:
+            assert self._counts(conn, plan_id, qid) == {
+                "plans": 0,
+                "questions": 0,
+                "raw_results": 0,
+                "reports": 0,
+                "findings": 0,
+            }
+        # Knowledge entries are the shared KB — they must survive.
+        with get_db() as conn:
+            assert (
+                conn.execute(
+                    "SELECT COUNT(*) FROM knowledge_entries WHERE id = ?", (entry,)
+                ).fetchone()[0]
+                == 1
+            )
+
+    def test_delete_cancelled_keeps_everything(self, seeded, monkeypatch, capsys):
+        plan_id, qid, entry = seeded
+        _script_input(monkeypatch, ["nope"])
+        run_mod.main(["delete", plan_id])
+        assert "Cancelled" in capsys.readouterr().out
+        with get_db() as conn:
+            counts = self._counts(conn, plan_id, qid)
+        assert counts["plans"] == 1 and counts["findings"] == 1
+
+    def test_delete_not_found(self, capsys):
+        run_mod.main(["delete", "plan_does_not_exist"])
+        assert "not found" in capsys.readouterr().out
+
+    def test_delete_missing_id_shows_usage_only(self, capsys):
+        run_mod.main(["delete"])
+        out = capsys.readouterr().out
+        assert "Usage: python run.py delete <plan_id>" in out
+        assert "Type 'yes' to confirm" not in out
+
+    def test_delete_via_menu_by_number(self, seeded, monkeypatch, capsys):
+        plan_id, qid, entry = seeded
+        # menu → 8 (delete) → 1 (plan) → yes → 0 (quit)
+        _script_input(monkeypatch, ["8", "1", "yes", "0"])
+        run_mod.main([])
+        out = capsys.readouterr().out
+        assert "Select a plan to delete" in out
+        assert "deleted" in out
+        with get_db() as conn:
+            assert (
+                conn.execute("SELECT COUNT(*) FROM plans WHERE id = ?", (plan_id,)).fetchone()[0]
+                == 0
+            )
+
+    def test_delete_via_menu_by_plan_id(self, seeded, monkeypatch, capsys):
+        plan_id, qid, entry = seeded
+        _script_input(monkeypatch, ["8", plan_id, "yes", "0"])
+        run_mod.main([])
+        assert "deleted" in capsys.readouterr().out
+
+    def test_delete_db_function_missing_plan(self):
+        from db.knowledge import delete_plan
+
+        assert delete_plan("plan_missing") is False
 
 
 # ── ui/views.py — backlog browser ───────────────────────────────────
@@ -735,6 +898,24 @@ class TestBacklog:
         assert "Pick a plan" in out
         assert "Backlog" in out
 
+    def test_backlog_expand_command(self, seeded, monkeypatch, capsys):
+        """Regression: 'e <n>' crashed with NameError — the command
+        handler referenced input_fn without having it in scope."""
+        plan_id, (q1, q2, q3, q4) = seeded
+        # e 1 → expand, "" → Enter to continue, q → quit
+        _script_input(monkeypatch, ["e 1", "", "q"])
+        run_mod.main(["backlog", plan_id])
+        out = capsys.readouterr().out
+        assert "Full question:" in out
+        assert "High pending question" in out
+
+    def test_backlog_expand_out_of_range(self, seeded, monkeypatch, capsys):
+        plan_id, (q1, q2, q3, q4) = seeded
+        _script_input(monkeypatch, ["e 9", "q"])
+        run_mod.main(["backlog", plan_id])
+        out = capsys.readouterr().out
+        assert "No question #9 in the backlog." in out
+
 
 # ── ui/views.py — results browser ───────────────────────────────────
 
@@ -743,9 +924,7 @@ class TestResults:
     @pytest.fixture
     def seeded(self):
         plan_id = create_plan("Results seed", [])
-        qids = create_questions(
-            plan_id, [{"question": "Seed question?", "priority": "high"}]
-        )
+        qids = create_questions(plan_id, [{"question": "Seed question?", "priority": "high"}])
         entry = create_knowledge_entry(
             "Seed entry",
             "Entry summary",
@@ -784,10 +963,7 @@ class TestResults:
         plan_id = create_plan("Empty results", [])
         _script_input(monkeypatch, ["q"])
         run_mod.main(["results", plan_id])
-        assert (
-            "No findings or knowledge entries for this plan yet."
-            in capsys.readouterr().out
-        )
+        assert "No findings or knowledge entries for this plan yet." in capsys.readouterr().out
 
 
 # ── ui/views.py — reports browser + save_report ─────────────────────
@@ -874,9 +1050,7 @@ class TestPrintEvent:
         from db.knowledge import set_question_in_progress
 
         plan_id = create_plan("Step lines", [])
-        qids = create_questions(
-            plan_id, [{"question": "The picked question?", "priority": "high"}]
-        )
+        qids = create_questions(plan_id, [{"question": "The picked question?", "priority": "high"}])
         set_question_in_progress(qids[0])
 
         # manage_backlog_node returns {} — the line must come from the DB.
@@ -893,9 +1067,7 @@ class TestPrintEvent:
         from db.knowledge import set_question_in_progress, store_raw_result
 
         plan_id = create_plan("Step lines", [])
-        qids = create_questions(
-            plan_id, [{"question": "Seed question?", "priority": "high"}]
-        )
+        qids = create_questions(plan_id, [{"question": "Seed question?", "priority": "high"}])
         set_question_in_progress(qids[0])
         rid = store_raw_result(qids[0], plan_id, "q", "exa", "content", "Source")
         create_finding(
@@ -979,9 +1151,7 @@ class TestEndToEnd:
         assert n_resolved == 1
         assert (tmp_path / "checkpoints.db").exists()
         # short query → single question, no LLM refinement prompt
-        assert not any(
-            "focused, searchable sub-questions" in p for p in MockLLM.prompts
-        )
+        assert not any("focused, searchable sub-questions" in p for p in MockLLM.prompts)
 
     def test_ask_continue_then_stop(self, e2e_env, tmp_path, monkeypatch, capsys):
         """Iteration 1 → review → 'continue' → iteration 2 also hits the
